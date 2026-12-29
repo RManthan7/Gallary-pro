@@ -2,11 +2,8 @@ package com.amoled.gallery.ui.screens
 
 import android.app.Activity
 import android.content.Context
-import android.content.Intent
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
-import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -14,8 +11,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,6 +67,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +96,10 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.ts.AdtsExtractor
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.ui.theme.AmoledPalette
@@ -101,12 +107,14 @@ import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
 import com.amoled.gallery.video.AudioBalanceMath
 import com.amoled.gallery.video.AudioBalanceProcessor
+import com.amoled.gallery.video.ExternalVideoPlayerHelper
 import com.amoled.gallery.video.PlaybackSpeedPresets
 import com.amoled.gallery.video.VideoAspectMode
 import com.amoled.gallery.video.VideoLoopMode
 import com.amoled.gallery.video.VideoTrackOption
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class ExoPlayerHandle(
@@ -194,6 +202,8 @@ fun ExoVideoPlayerPage(
     audioBalance: Float,
     monoAudioEnabled: Boolean,
     onToggleChrome: () -> Unit,
+    onUserInteraction: () -> Unit = {},
+    onZoomChanged: (Boolean) -> Unit = {},
     onPlayerReady: (ExoPlayerHandle) -> Unit,
     onTracksChanged: () -> Unit,
     onPlaybackStateChanged: (playing: Boolean, positionMs: Long, durationMs: Long) -> Unit,
@@ -229,8 +239,18 @@ fun ExoVideoPlayerPage(
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
 
+        // Enable wide container & seeking flags across MP4, MKV, WebM, MOV, AVI, FLV, MPEG-TS
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+            .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
+            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
 
         ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context, extractorsFactory))
@@ -252,13 +272,30 @@ fun ExoVideoPlayerPage(
     val handle = remember(exoPlayer) { ExoPlayerHandle(exoPlayer, balanceProcessor) }
 
     var playerError by remember(item.uriString) { mutableStateOf<String?>(null) }
+    var unsupportedTrackHint by remember(item.uriString) { mutableStateOf<String?>(null) }
     var gestureHudLabel by remember { mutableStateOf<String?>(null) }
     var gestureHudIconIsVolume by remember { mutableStateOf(false) }
     var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
     var boxWidthPx by remember { mutableFloatStateOf(1f) }
     var boxHeightPx by remember { mutableFloatStateOf(1f) }
 
-    // Keep live DSP balance/mono updated with zero audio dropout
+    // Smooth pinch-to-zoom & pan state
+    var zoomScale by remember(item.uriString) { mutableFloatStateOf(1f) }
+    var panOffset by remember(item.uriString) { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(isActive) {
+        if (!isActive) {
+            zoomScale = 1f
+            panOffset = Offset.Zero
+            onZoomChanged(false)
+        }
+    }
+
+    LaunchedEffect(zoomScale) {
+        onZoomChanged(zoomScale > 1.02f)
+    }
+
+    // Live DSP balance & mono updates (zero audio dropout)
     LaunchedEffect(audioBalance, monoAudioEnabled) {
         balanceProcessor.balance = audioBalance
         balanceProcessor.monoEnabled = monoAudioEnabled
@@ -289,7 +326,7 @@ fun ExoVideoPlayerPage(
         }
     }
 
-    // Lifecycle-safe pause/resume (keeps playing in PiP mode!)
+    // Lifecycle-safe pause/resume (continues smoothly in PiP mode)
     DisposableEffect(lifecycleOwner, exoPlayer, isActive) {
         val observer = LifecycleEventObserver { _, event ->
             val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -308,8 +345,15 @@ fun ExoVideoPlayerPage(
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                val codeName = error.errorCodeName
-                playerError = "${error.localizedMessage ?: "Unsupported video codec/container"} ($codeName)"
+                val hint = when {
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                        "Unsupported OEM codec in this file. Open in PLAYit, VLC, or MX Player."
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
+                        "Container format not supported natively. Try an external player."
+                    else -> error.localizedMessage ?: "Playback failed (${error.errorCodeName})"
+                }
+                playerError = hint
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -320,6 +364,25 @@ fun ExoVideoPlayerPage(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                // Warn gracefully if a container has video/audio tracks whose codec is unsupported
+                var hasAnyAudio = false
+                var hasSupportedAudio = false
+                var hasAnyVideo = false
+                var hasSupportedVideo = false
+                for (g in tracks.groups) {
+                    if (g.type == C.TRACK_TYPE_AUDIO) {
+                        hasAnyAudio = true
+                        if (g.isSupported) hasSupportedAudio = true
+                    } else if (g.type == C.TRACK_TYPE_VIDEO) {
+                        hasAnyVideo = true
+                        if (g.isSupported) hasSupportedVideo = true
+                    }
+                }
+                unsupportedTrackHint = when {
+                    hasAnyVideo && !hasSupportedVideo -> "Video codec unsupported"
+                    hasAnyAudio && !hasSupportedAudio -> "Audio codec unsupported"
+                    else -> null
+                }
                 onTracksChanged()
             }
         }
@@ -359,12 +422,14 @@ fun ExoVideoPlayerPage(
                 boxWidthPx = it.width.toFloat().coerceAtLeast(1f)
                 boxHeightPx = it.height.toFloat().coerceAtLeast(1f)
             }
+            // Tap to toggle chrome · Double-tap left/right to seek ±10s, center to play/pause
             .pointerInput(exoPlayer) {
                 detectTapGestures(
                     onTap = { onToggleChrome() },
                     onDoubleTap = { offset ->
-                        val isLeft = offset.x < boxWidthPx * 0.4f
-                        val isRight = offset.x > boxWidthPx * 0.6f
+                        onUserInteraction()
+                        val isLeft = offset.x < boxWidthPx * 0.38f
+                        val isRight = offset.x > boxWidthPx * 0.62f
                         when {
                             isLeft -> {
                                 handle.seekExact(exoPlayer.currentPosition - 10_000L)
@@ -374,48 +439,91 @@ fun ExoVideoPlayerPage(
                                 handle.seekExact(exoPlayer.currentPosition + 10_000L)
                                 doubleTapFeedback = "+10s"
                             }
+                            zoomScale > 1.05f -> {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            }
                             else -> handle.togglePlayPause()
                         }
                     },
                 )
             }
+            // Combined Pinch-to-Zoom + Pan + 1-finger Brightness (left) / Volume (right) drag
             .pointerInput(activity, audioManager) {
+                var isVerticalGesture = false
+                var gestureDecided = false
                 var adjustingBrightness = true
                 var startBrightness = 0.5f
                 var startVol = 0f
                 var maxVol = 15
-                detectVerticalDragGestures(
-                    onDragStart = { offset ->
-                        adjustingBrightness = offset.x < boxWidthPx * 0.5f
-                        if (adjustingBrightness) {
-                            val current = activity?.window?.attributes?.screenBrightness ?: -1f
-                            startBrightness = if (current in 0f..1f) current else 0.5f
-                        } else if (audioManager != null) {
-                            maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                            startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    isVerticalGesture = false
+                    gestureDecided = false
+                    adjustingBrightness = down.position.x < boxWidthPx * 0.5f
+                    if (adjustingBrightness) {
+                        val current = activity?.window?.attributes?.screenBrightness ?: -1f
+                        startBrightness = if (current in 0f..1f) current else 0.5f
+                    } else if (audioManager != null) {
+                        maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol
+                    }
+
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2 || zoomScale > 1.02f) {
+                            // Multi-touch pinch-to-zoom or panning while zoomed
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+                            zoomScale = newScale
+                            if (newScale > 1.02f) {
+                                val maxX = (boxWidthPx * (newScale - 1f)) / 2f
+                                val maxY = (boxHeightPx * (newScale - 1f)) / 2f
+                                panOffset = Offset(
+                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                    y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY),
+                                )
+                            } else {
+                                panOffset = Offset.Zero
+                            }
+                            gestureHudLabel = null
+                            event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1) {
+                            val change = event.changes.first()
+                            val delta = change.position - change.previousPosition
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            if (!gestureDecided && (abs(totalDy) > 18f || abs(totalDx) > 18f)) {
+                                gestureDecided = true
+                                isVerticalGesture = abs(totalDy) > abs(totalDx) * 1.25f
+                            }
+                            if (isVerticalGesture) {
+                                change.consume()
+                                val fracDelta = -delta.y / (boxHeightPx * 0.7f)
+                                if (adjustingBrightness && activity != null) {
+                                    startBrightness = (startBrightness + fracDelta).coerceIn(0.05f, 1f)
+                                    val lp = activity.window.attributes
+                                    lp.screenBrightness = startBrightness
+                                    activity.window.attributes = lp
+                                    gestureHudIconIsVolume = false
+                                    gestureHudLabel = "Brightness ${(startBrightness * 100).roundToInt()}%"
+                                } else if (audioManager != null) {
+                                    startVol = (startVol + fracDelta).coerceIn(0f, 1f)
+                                    val targetInt = (startVol * maxVol).roundToInt().coerceIn(0, maxVol)
+                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
+                                    gestureHudIconIsVolume = true
+                                    gestureHudLabel = "Volume ${(startVol * 100).roundToInt()}%"
+                                }
+                            }
                         }
-                    },
-                    onVerticalDrag = { change, dragAmount ->
-                        change.consume()
-                        val delta = -dragAmount / (boxHeightPx * 0.7f)
-                        if (adjustingBrightness && activity != null) {
-                            startBrightness = (startBrightness + delta).coerceIn(0.05f, 1f)
-                            val lp = activity.window.attributes
-                            lp.screenBrightness = startBrightness
-                            activity.window.attributes = lp
-                            gestureHudIconIsVolume = false
-                            gestureHudLabel = "Brightness ${(startBrightness * 100).roundToInt()}%"
-                        } else if (audioManager != null) {
-                            startVol = (startVol + delta).coerceIn(0f, 1f)
-                            val targetInt = (startVol * maxVol).roundToInt().coerceIn(0, maxVol)
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
-                            gestureHudIconIsVolume = true
-                            gestureHudLabel = "Volume ${(startVol * 100).roundToInt()}%"
-                        }
-                    },
-                    onDragEnd = { gestureHudLabel = null },
-                    onDragCancel = { gestureHudLabel = null },
-                )
+                    } while (event.changes.any { it.pressed })
+                    gestureHudLabel = null
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -432,8 +540,62 @@ fun ExoVideoPlayerPage(
                 view.resizeMode = aspectMode.resizeMode
                 if (view.player !== exoPlayer) view.player = exoPlayer
             },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = zoomScale
+                    scaleY = zoomScale
+                    translationX = panOffset.x
+                    translationY = panOffset.y
+                },
         )
+
+        // Subtle zoom pill when zoomed in
+        AnimatedVisibility(
+            visible = zoomScale > 1.05f,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 60.dp),
+        ) {
+            Text(
+                text = String.format(Locale.US, "%.1f×", zoomScale),
+                style = MonoSmTextStyle.copy(fontSize = 11.sp),
+                color = AmoledPalette.Primary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(AmoledPalette.Scrim.copy(alpha = 0.72f))
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), CircleShape)
+                    .clickable {
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+
+        // Non-intrusive warning pill when container has unsupported audio/video codec
+        val trackWarn = unsupportedTrackHint
+        if (trackWarn != null && playerError == null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 60.dp)
+                    .clip(CircleShape)
+                    .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.88f))
+                    .border(1.dp, AmoledPalette.Error.copy(alpha = 0.5f), CircleShape)
+                    .clickable { ExternalVideoPlayerHelper.openExternal(context, item.uri, item.mimeType) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Outlined.ErrorOutline, null, tint = AmoledPalette.Error, modifier = Modifier.size(14.dp))
+                Text(
+                    text = "$trackWarn · Open external",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmoledPalette.OnSurface,
+                )
+            }
+        }
 
         // Double-tap seek indicator
         AnimatedVisibility(
@@ -446,7 +608,7 @@ fun ExoVideoPlayerPage(
                     .clip(CircleShape)
                     .background(AmoledPalette.Scrim.copy(alpha = 0.78f))
                     .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.6f), CircleShape)
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -455,11 +617,7 @@ fun ExoVideoPlayerPage(
                     contentDescription = null,
                     tint = AmoledPalette.Primary,
                 )
-                Text(
-                    text = doubleTapFeedback.orEmpty(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = AmoledPalette.OnSurface,
-                )
+                Text(doubleTapFeedback.orEmpty(), style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
             }
         }
 
@@ -468,14 +626,14 @@ fun ExoVideoPlayerPage(
             visible = gestureHudLabel != null,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 68.dp),
         ) {
             Row(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.92f))
+                    .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.88f))
                     .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.45f), CircleShape)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -483,31 +641,27 @@ fun ExoVideoPlayerPage(
                     imageVector = if (gestureHudIconIsVolume) Icons.AutoMirrored.Outlined.VolumeUp else Icons.Outlined.Brightness6,
                     contentDescription = null,
                     tint = AmoledPalette.Primary,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(16.dp),
                 )
-                Text(
-                    text = gestureHudLabel.orEmpty(),
-                    style = MonoSmTextStyle,
-                    color = AmoledPalette.OnSurface,
-                )
+                Text(gestureHudLabel.orEmpty(), style = MonoSmTextStyle, color = AmoledPalette.OnSurface)
             }
         }
 
-        // Graceful error fallback UI for unsupported OEM codecs
+        // Clean, non-intrusive error banner with Retry & Open External (PLAYit/VLC/MX Player)
         val err = playerError
         if (err != null) {
             Column(
                 modifier = Modifier
-                    .padding(24.dp)
+                    .padding(horizontal = 24.dp)
                     .clip(RoundedCornerShape(AmoledRadius.Lg))
-                    .background(AmoledPalette.SurfaceContainer.copy(alpha = 0.96f))
+                    .background(AmoledPalette.SurfaceContainer.copy(alpha = 0.94f))
                     .border(1.dp, AmoledPalette.Error.copy(alpha = 0.5f), RoundedCornerShape(AmoledRadius.Lg))
-                    .padding(20.dp),
+                    .padding(18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Outlined.ErrorOutline, null, tint = AmoledPalette.Error, modifier = Modifier.size(34.dp))
-                Text("Codec not supported here", style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
+                Icon(Icons.Outlined.ErrorOutline, null, tint = AmoledPalette.Error, modifier = Modifier.size(30.dp))
+                Text("Can't decode this video natively", style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
                 Text(
                     text = err,
                     style = MaterialTheme.typography.bodySmall,
@@ -520,21 +674,15 @@ fun ExoVideoPlayerPage(
                         exoPlayer.prepare()
                         exoPlayer.play()
                     }) {
-                        Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Retry")
                     }
                     Button(
-                        onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(item.uri, item.mimeType.ifBlank { "video/*" })
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { context.startActivity(Intent.createChooser(intent, "Open video with")) }
-                        },
+                        onClick = { ExternalVideoPlayerHelper.openExternal(context, item.uri, item.mimeType) },
                         colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
                     ) {
-                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Open External")
                     }
@@ -567,20 +715,37 @@ fun VideoPlayerControlsSheet(
     onSelectTrack: (VideoTrackOption) -> Unit,
     onDisableSubtitles: () -> Unit,
     onOpenSystemBalance: () -> Unit,
+    onOpenExternal: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Icon(Icons.Outlined.Tune, null, tint = AmoledPalette.Primary, modifier = Modifier.size(20.dp))
-            Text("Player & Audio Controls", style = MaterialTheme.typography.titleLarge, color = AmoledPalette.OnSurface)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Outlined.Tune, null, tint = AmoledPalette.Primary, modifier = Modifier.size(20.dp))
+                Text("Player & Audio Controls", style = MaterialTheme.typography.titleLarge, color = AmoledPalette.OnSurface)
+            }
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(AmoledPalette.SurfaceContainerHigh)
+                    .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+                    .clickable(onClick = onOpenExternal)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, tint = AmoledPalette.Primary, modifier = Modifier.size(13.dp))
+                Text("External", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+            }
         }
 
         // Earbud Left/Right Balance Card
@@ -603,11 +768,7 @@ fun VideoPlayerControlsSheet(
                     Text("Earbud L / R Balance", style = MaterialTheme.typography.titleSmall, color = AmoledPalette.OnSurface)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = AudioBalanceMath.formatBalanceLabel(audioBalance),
-                        style = MonoSmTextStyle,
-                        color = AmoledPalette.Primary,
-                    )
+                    Text(AudioBalanceMath.formatBalanceLabel(audioBalance), style = MonoSmTextStyle, color = AmoledPalette.Primary)
                     Text(
                         text = "Center",
                         style = MaterialTheme.typography.labelSmall,
@@ -686,7 +847,7 @@ fun VideoPlayerControlsSheet(
                 PlaybackSpeedPresets.All.forEach { spd ->
                     SheetChoiceChip(
                         label = PlaybackSpeedPresets.format(spd),
-                        selected = kotlin.math.abs(playbackSpeed - spd) < 0.01f,
+                        selected = abs(playbackSpeed - spd) < 0.01f,
                         onClick = { onSpeedChange(spd) },
                     )
                 }

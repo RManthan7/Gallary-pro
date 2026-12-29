@@ -2,6 +2,7 @@ package com.amoled.gallery.video
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
@@ -16,7 +17,7 @@ import kotlin.math.roundToInt
 enum class VideoAspectMode(val label: String, val resizeMode: Int) {
     FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
     FILL("Fill", AspectRatioFrameLayout.RESIZE_MODE_FILL),
-    CROP("Crop", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    CROP("Zoom", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
 }
 
 enum class VideoLoopMode(val label: String) {
@@ -90,6 +91,35 @@ object AudioBalanceMath {
             }
         }
         return false
+    }
+}
+
+object ExternalVideoPlayerHelper {
+    fun openExternal(context: Context, uri: Uri, mimeType: String): Boolean {
+        val resolvedMime = mimeType.ifBlank { "video/*" }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            val chooser = Intent.createChooser(intent, "Open video with")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+            true
+        }.getOrElse {
+            // Fallback to generic video/* if specific container MIME had no matching handler
+            runCatching {
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(
+                    Intent.createChooser(fallback, "Open video with")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                true
+            }.getOrDefault(false)
+        }
     }
 }
 
