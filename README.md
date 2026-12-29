@@ -65,13 +65,24 @@ amoled-gallery/
 - **Editor**: Non-destructive `Crop` (presets + rotate 90° + flip H), `Adjust` (7 filter presets + brightness/contrast/color/warmth sliders), `Text` (font, size, color, draggable), `Draw` (Pen/Marker/Neon, color swatches, width, undo, clear), and lossless video `Trim` (`MediaExtractor` + `MediaMuxer`).
 - **Settings**: `Google Photos backup` hook, `On this day`, `View hidden albums (PIN/Bio)`, `Set/Change Vault PIN`, `Secure sharing` (EXIF GPS/device stripping), `Convert HEIF before sending`, `Auto-group Faces & HD (P2)` toggle, `Grid columns` (`3`/`4`/`5`), `Default startup tab`, and `Cache limit` (`0.5`–`4.0 GB`) + Clear Cache.
 
-## Phase 2 Clean Stubs
+## Mobile Back Navigation Stack
 
-No heavy ML libraries (ML Kit / TFLite / MediaPipe) are bundled yet. Clean interfaces live in `com.amoled.gallery.phase2`:
-- `FaceGroupingEngine`
-- `StickerExtractor` (long-press sticker copy)
-- `BackgroundRemover`
-- `ObjectEraser` (smart object erase)
+Android system/gesture Back never exits abruptly:
+1. Closes any open modal/dialog first.
+2. Closes inline **Search** bar if open.
+3. Exits **Multi-select** mode if active.
+4. From **Editor**: prompts **"Discard unsaved edits?"** if dirty, then returns to the exact previous screen.
+5. From **Settings** or **Collection Detail**: returns to the exact screen/tab that opened it.
+6. From **Albums** / **Memories**: switches to **Photos** tab.
+7. From root **Photos**: requires double-back within 2s (`"Press back again to exit"`).
+
+## Phase 2 On-Device Features (Implemented, Lightweight Footprint)
+
+Uses thin unbundled Play Services ML Kit clients (`play-services-mlkit-face-detection`, `play-services-mlkit-subject-segmentation`) paired with pure-Kotlin offline fallbacks — adding only ~1 MB to the debug APK with zero oversized native blobs:
+- **People & Faces grouping** (`MlKitFaceGroupingEngine`): ML Kit detection + offline `android.media.FaceDetector` fallback, perceptual face descriptor clustering, saved circular avatar crops, tap to view photos, long-press to rename, persisted locally, wired to **Auto-group Faces & HD (P2)** toggle in Settings.
+- **Long-press Copy Sticker** (`OnDeviceStickerExtractor`): Long-press a photo (or tap **Copy Sticker**) in the Editor to lift the subject into a trimmed transparent PNG, copy to clipboard via `FileProvider`, or share directly.
+- **Remove BG** (`OnDeviceBackgroundRemover`): Before/After transparency checkerboard preview, apply to Editor canvas (alpha-preserving PNG export), or save transparent PNG directly to `Pictures/AMOLED Gallery/`.
+- **Smart Object Erase** (`InpaintingObjectEraser`): Dedicated **Erase** brush mask tool in Editor with pure-Kotlin iterative boundary-diffusion inpainting and Undo support.
 
 ## Building APKs with GitHub Actions
 

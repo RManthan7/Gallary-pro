@@ -1,12 +1,41 @@
 package com.amoled.gallery.phase2
 
+import android.content.Context
+
 /**
- * Central registry exposing Phase 2 capabilities.
- * Swap stub implementations with real on-device ML modules in Phase 2 without changing UI code.
+ * Central registry exposing Phase 2 on-device ML capabilities.
+ * Initialized with real lightweight implementations in GalleryApp.onCreate().
  */
 object Phase2Registry {
-    val faceGroupingEngine: FaceGroupingEngine = StubFaceGroupingEngine()
-    val stickerExtractor: StickerExtractor = StubStickerExtractor()
-    val backgroundRemover: BackgroundRemover = StubBackgroundRemover()
-    val objectEraser: ObjectEraser = StubObjectEraser()
+    @Volatile
+    var faceGroupingEngine: FaceGroupingEngine = StubFaceGroupingEngine()
+        private set
+
+    @Volatile
+    var stickerExtractor: StickerExtractor = StubStickerExtractor()
+        private set
+
+    @Volatile
+    var backgroundRemover: BackgroundRemover = StubBackgroundRemover()
+        private set
+
+    @Volatile
+    var objectEraser: ObjectEraser = StubObjectEraser()
+        private set
+
+    @Volatile
+    private var initialized = false
+
+    fun initialize(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val appContext = context.applicationContext
+            faceGroupingEngine = MlKitFaceGroupingEngine(appContext)
+            stickerExtractor = OnDeviceStickerExtractor(appContext)
+            backgroundRemover = OnDeviceBackgroundRemover(appContext)
+            objectEraser = InpaintingObjectEraser(appContext)
+            initialized = true
+        }
+    }
 }

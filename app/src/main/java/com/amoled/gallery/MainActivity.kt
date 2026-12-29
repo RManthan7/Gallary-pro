@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,13 +18,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +42,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.amoled.gallery.data.StartupTab
+import com.amoled.gallery.ui.BackOutcome
 import com.amoled.gallery.ui.GalleryDestination
 import com.amoled.gallery.ui.GalleryViewModel
 import com.amoled.gallery.ui.components.FloatingBottomNav
@@ -72,6 +82,41 @@ private fun GalleryRoot(
 
     var showVerifyPinDialog by remember { mutableStateOf(false) }
     var showSetupPinDialog by remember { mutableStateOf(false) }
+    var showDiscardEditorDialog by remember { mutableStateOf(false) }
+    var editorHasUnsavedChanges by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+
+    fun handleBackAction() {
+        when {
+            showVerifyPinDialog -> showVerifyPinDialog = false
+            showSetupPinDialog -> showSetupPinDialog = false
+            showDiscardEditorDialog -> showDiscardEditorDialog = false
+            else -> when (vm.handleSystemBack(hasEditorUnsavedChanges = editorHasUnsavedChanges)) {
+                BackOutcome.Handled -> {
+                    if (state.destination is GalleryDestination.Editor) {
+                        editorHasUnsavedChanges = false
+                    }
+                }
+                BackOutcome.ConfirmDiscardEditor -> {
+                    showDiscardEditorDialog = true
+                }
+                BackOutcome.RequestExitConfirmation -> {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastBackPressMs < 2000L) {
+                        activity.finish()
+                    } else {
+                        lastBackPressMs = now
+                        Toast.makeText(context, "Press back again to exit", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    // Intercept system/gesture Back globally so app never exits abruptly
+    BackHandler(enabled = true) {
+        handleBackAction()
+    }
 
     val requiredPermissions = remember {
         when {
@@ -156,8 +201,10 @@ private fun GalleryRoot(
                     EditorScreen(
                         item = dest.item,
                         convertHeifToJpeg = state.settings.convertHeifToJpeg,
-                        onBack = vm::navigateBack,
+                        onRequestBack = ::handleBackAction,
+                        onUnsavedChangesChanged = { editorHasUnsavedChanges = it },
                         onSaved = { uri ->
+                            editorHasUnsavedChanges = false
                             vm.onMediaExported(uri)
                             vm.navigateBack()
                         },
@@ -170,7 +217,9 @@ private fun GalleryRoot(
                     SettingsScreen(
                         settings = state.settings,
                         cacheSizeLabel = state.cacheSizeLabel,
-                        onBack = vm::navigateBack,
+                        faceClusterCount = state.faceClusters.size,
+                        faceScanProgress = state.faceScanProgress,
+                        onBack = ::handleBackAction,
                         onGooglePhotosBackupChange = vm::setGooglePhotosBackup,
                         onOnThisDayChange = vm::setOnThisDay,
                         onToggleViewHiddenAlbums = { enable ->
@@ -181,6 +230,8 @@ private fun GalleryRoot(
                         onSecureSharingChange = vm::setSecureSharing,
                         onConvertHeifChange = vm::setConvertHeif,
                         onAutoGroupFacesP2Change = vm::setAutoGroupFacesP2,
+                        onScanFacesNow = vm::scanFacesNow,
+                        onClearFaceIndex = vm::clearFaceClusters,
                         onGridColumnsChange = vm::setGridColumns,
                         onDefaultStartupTabChange = vm::setDefaultStartupTab,
                         onCacheLimitChange = vm::setCacheLimitGb,
@@ -189,7 +240,7 @@ private fun GalleryRoot(
                 }
 
                 is GalleryDestination.CollectionDetail -> {
-                    val detailItems = remember(dest, state.allMedia, state.settings) {
+                    val detailItems = remember(dest, state.allMedia, state.settings, state.faceClusters) {
                         vm.itemsForDetail(dest)
                     }
                     CollectionDetailScreen(
@@ -198,10 +249,10 @@ private fun GalleryRoot(
                         gridColumns = state.settings.gridColumns,
                         selectedUris = state.selectedUris,
                         selectMode = state.selectMode,
-                        onBack = vm::navigateBack,
+                        onBack = ::handleBackAction,
                         onTapItem = vm::onTileTapped,
                         onLongPressItem = vm::onTileLongPressed,
-                        onRestoreAll = { vm.restoreFromTrash(detailItems.map { it.uri.toString() }) },
+                        onRestoreAll = { vm.restoreFromTrash(detailItems.map { it.uriString }) },
                         onEmptyTrash = vm::emptyTrash,
                     )
                 }
@@ -249,6 +300,9 @@ private fun GalleryRoot(
                                 state = state,
                                 onOpenSmartCollection = vm::openSmartCollection,
                                 onOpenCustomCollection = vm::openCustomCollection,
+                                onOpenFaceCluster = vm::openFaceCluster,
+                                onScanFaces = vm::scanFacesNow,
+                                onRenameFaceCluster = vm::renameFaceCluster,
                                 onAddCustomCollection = vm::addCustomCollection,
                                 onRemoveCustomCollection = vm::removeCustomCollection,
                                 onNotify = vm::emitMessage,
@@ -257,10 +311,9 @@ private fun GalleryRoot(
                         }
                     }
 
-                    // Bottom floating nav or contextual multi-select bar
                     if (state.selectMode) {
                         val singleSelected = state.selectedUris.singleOrNull()?.let { uriStr ->
-                            state.allMedia.firstOrNull { it.uri.toString() == uriStr }
+                            state.allMedia.firstOrNull { it.uriString == uriStr }
                         }
                         MultiSelectActionBar(
                             selectedCount = state.selectedUris.size,
@@ -282,6 +335,38 @@ private fun GalleryRoot(
                 }
             }
         }
+    }
+
+    if (showDiscardEditorDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardEditorDialog = false },
+            containerColor = AmoledPalette.SurfaceContainer,
+            title = { Text("Discard unsaved edits?", color = AmoledPalette.OnSurface) },
+            text = {
+                Text(
+                    "You have unsaved changes in the editor. Leave without saving?",
+                    color = AmoledPalette.OnSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDiscardEditorDialog = false
+                        editorHasUnsavedChanges = false
+                        vm.navigateBack()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AmoledPalette.Error,
+                        contentColor = AmoledPalette.OnError,
+                    ),
+                ) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardEditorDialog = false }) {
+                    Text("Keep Editing", color = AmoledPalette.Primary)
+                }
+            },
+        )
     }
 
     if (showVerifyPinDialog) {

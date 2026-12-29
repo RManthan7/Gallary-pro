@@ -1,13 +1,20 @@
 package com.amoled.gallery.ui.editor
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import android.graphics.PointF
 import android.net.Uri
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Flip
 import androidx.compose.material.icons.outlined.Share
@@ -35,6 +44,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
@@ -42,6 +52,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +70,7 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,19 +84,26 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.phase2.ExtractedSticker
+import com.amoled.gallery.phase2.InpaintingObjectEraser
+import com.amoled.gallery.phase2.OnDeviceStickerExtractor
 import com.amoled.gallery.phase2.Phase2Registry
 import com.amoled.gallery.phase2.Phase2Result
-import com.amoled.gallery.util.MediaEditorExporter
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
+import com.amoled.gallery.util.HeifConverter
+import com.amoled.gallery.util.MediaEditorExporter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun EditorScreen(
     item: MediaItem,
     convertHeifToJpeg: Boolean,
-    onBack: () -> Unit,
+    onRequestBack: () -> Unit,
+    onUnsavedChangesChanged: (Boolean) -> Unit,
     onSaved: (Uri) -> Unit,
     onShare: (MediaItem) -> Unit,
     onNotify: (String) -> Unit,
@@ -93,16 +112,31 @@ fun EditorScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var state by remember(item.uri) {
+    var state by remember(item.uriString) {
         mutableStateOf(
-            EditorState(
-                activeTool = if (item.isVideo) EditorTool.TRIM else EditorTool.ADJUST
-            )
+            EditorState(activeTool = if (item.isVideo) EditorTool.TRIM else EditorTool.ADJUST)
         )
     }
     val activeStrokePoints = remember { mutableStateListOf<Offset>() }
+    val activeErasePoints = remember { mutableStateListOf<Offset>() }
+
+    // Modified base bitmap (from Smart Object Erase or Remove BG Apply) + single-step undo history
+    var workingBaseBitmap by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
+    val bitmapUndoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
+
     var isSaving by remember { mutableStateOf(false) }
+    var isProcessingAi by remember { mutableStateOf(false) }
+    var processingLabel by remember { mutableStateOf("") }
     var showTextDialog by remember { mutableStateOf(false) }
+
+    // Phase 2 modal previews
+    var stickerPreview by remember { mutableStateOf<ExtractedSticker?>(null) }
+    var removeBgPreview by remember { mutableStateOf<Bitmap?>(null) }
+
+    val hasUnsavedChanges = state.hasVisualEdits || workingBaseBitmap != null
+    LaunchedEffect(hasUnsavedChanges) {
+        onUnsavedChangesChanged(hasUnsavedChanges)
+    }
 
     val colorMatrixArray = remember(state.brightness, state.contrast, state.saturation, state.temperature) {
         MediaEditorExporter.buildColorMatrix(
@@ -113,6 +147,70 @@ fun EditorScreen(
         ).array
     }
 
+    fun triggerStickerExtraction(point: PointF) {
+        if (item.isVideo || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Extracting sticker..."
+            val result = Phase2Registry.stickerExtractor.extractAtPoint(item.uri, point)
+            isProcessingAi = false
+            when (result) {
+                is Phase2Result.Success -> stickerPreview = result.value
+                is Phase2Result.Unavailable -> onNotify(result.reason)
+                is Phase2Result.NotImplemented -> onNotify(result.detail)
+            }
+        }
+    }
+
+    fun triggerRemoveBg() {
+        if (item.isVideo || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Removing background..."
+            val result = Phase2Registry.backgroundRemover.removeBackground(item.uri)
+            isProcessingAi = false
+            when (result) {
+                is Phase2Result.Success -> removeBgPreview = result.value
+                is Phase2Result.Unavailable -> onNotify(result.reason)
+                is Phase2Result.NotImplemented -> onNotify(result.detail)
+            }
+        }
+    }
+
+    fun applySmartErase() {
+        if (item.isVideo || state.eraseStrokes.isEmpty() || isProcessingAi) return
+        val eraser = Phase2Registry.objectEraser as? InpaintingObjectEraser
+        if (eraser == null) {
+            onNotify("Object eraser unavailable")
+            return
+        }
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Erasing masked area..."
+            try {
+                val baseBitmap = withContext(Dispatchers.IO) {
+                    workingBaseBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+                        ?: HeifConverter.decodeBitmap(context, item.uri)
+                } ?: throw IllegalStateException("Could not decode image")
+
+                val maskBitmap = withContext(Dispatchers.IO) {
+                    buildEraseMaskBitmap(baseBitmap.width, baseBitmap.height, state.eraseStrokes)
+                }
+                val erased = eraser.eraseFromBitmap(baseBitmap, maskBitmap)
+                maskBitmap.recycle()
+
+                bitmapUndoStack.add(workingBaseBitmap)
+                workingBaseBitmap = erased
+                state = state.copy(eraseStrokes = emptyList())
+                onNotify("Object erased — tap Save to keep copy")
+            } catch (e: Exception) {
+                onNotify("Erase failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -120,7 +218,7 @@ fun EditorScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Header matching code.html (Back · filename · Save)
+        // Header (Back · filename · Share · Save)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -133,7 +231,7 @@ fun EditorScreen(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(AmoledPalette.SurfaceContainerHigh)
-                    .clickable(onClick = onBack)
+                    .clickable(onClick = onRequestBack)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             )
             Text(
@@ -168,7 +266,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(AmoledPalette.Primary)
-                        .clickable(enabled = !isSaving) {
+                        .clickable(enabled = !isSaving && !isProcessingAi) {
                             scope.launch {
                                 isSaving = true
                                 val result = if (item.isVideo) {
@@ -177,11 +275,19 @@ fun EditorScreen(
                                     val endMs = (state.trimEndFraction * duration).toLong()
                                     MediaEditorExporter.trimVideo(context, item, startMs, endMs)
                                 } else {
-                                    MediaEditorExporter.exportEditedImage(context, item, state, convertHeifToJpeg)
+                                    MediaEditorExporter.exportEditedImage(
+                                        context = context,
+                                        item = item,
+                                        state = state,
+                                        convertHeifToJpeg = convertHeifToJpeg,
+                                        overrideBaseBitmap = workingBaseBitmap,
+                                    )
                                 }
                                 isSaving = false
-                                result.onSuccess(onSaved)
-                                    .onFailure { onNotify("Export failed: ${it.message ?: "Error"}") }
+                                result.onSuccess { uri ->
+                                    onUnsavedChangesChanged(false)
+                                    onSaved(uri)
+                                }.onFailure { onNotify("Export failed: ${it.message ?: "Error"}") }
                             }
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -204,7 +310,7 @@ fun EditorScreen(
             }
         }
 
-        // Main preview canvas + Phase 2 AI chips matching code.html
+        // Main preview canvas + Phase 2 AI chips
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -238,60 +344,129 @@ fun EditorScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
-                    AsyncImage(
-                        model = item.uri,
-                        contentDescription = item.displayName,
-                        contentScale = ContentScale.Fit,
-                        colorFilter = ColorFilter.colorMatrix(ColorMatrix(colorMatrixArray)),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                rotationZ = state.rotationDegrees.toFloat()
-                                scaleX = if (state.flipHorizontal) -1f else 1f
-                                scaleY = if (state.flipVertical) -1f else 1f
-                            },
-                    )
+                    if (workingBaseBitmap?.hasAlpha() == true) {
+                        CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                    }
 
-                    // Freehand draw layer (Marker / Brush)
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(state.activeTool, state.brushColor, state.brushStyle, state.brushWidthFraction) {
-                                if (state.activeTool != EditorTool.DRAW) return@pointerInput
-                                detectDragGestures(
-                                    onDragStart = { offset ->
-                                        activeStrokePoints.clear()
-                                        activeStrokePoints.add(
-                                            Offset(
-                                                (offset.x / size.width).coerceIn(0f, 1f),
-                                                (offset.y / size.height).coerceIn(0f, 1f),
-                                            )
+                    val imageModifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            rotationZ = state.rotationDegrees.toFloat()
+                            scaleX = if (state.flipHorizontal) -1f else 1f
+                            scaleY = if (state.flipVertical) -1f else 1f
+                        }
+
+                    val baseOverride = workingBaseBitmap
+                    if (baseOverride != null) {
+                        Image(
+                            bitmap = baseOverride.asImageBitmap(),
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            colorFilter = ColorFilter.colorMatrix(ColorMatrix(colorMatrixArray)),
+                            modifier = imageModifier,
+                        )
+                    } else {
+                        AsyncImage(
+                            model = item.uri,
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            colorFilter = ColorFilter.colorMatrix(ColorMatrix(colorMatrixArray)),
+                            modifier = imageModifier,
+                        )
+                    }
+
+                    // Long-press sticker extraction gesture when not actively brushing
+                    val touchOverlayModifier = when (state.activeTool) {
+                        EditorTool.DRAW -> Modifier.pointerInput(
+                            state.activeTool,
+                            state.brushColor,
+                            state.brushStyle,
+                            state.brushWidthFraction,
+                        ) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    activeStrokePoints.clear()
+                                    activeStrokePoints.add(
+                                        Offset(
+                                            (offset.x / size.width).coerceIn(0f, 1f),
+                                            (offset.y / size.height).coerceIn(0f, 1f),
                                         )
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        activeStrokePoints.add(
-                                            Offset(
-                                                (change.position.x / size.width).coerceIn(0f, 1f),
-                                                (change.position.y / size.height).coerceIn(0f, 1f),
-                                            )
+                                    )
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    activeStrokePoints.add(
+                                        Offset(
+                                            (change.position.x / size.width).coerceIn(0f, 1f),
+                                            (change.position.y / size.height).coerceIn(0f, 1f),
                                         )
-                                    },
-                                    onDragEnd = {
-                                        if (activeStrokePoints.size >= 2) {
-                                            val newStroke = EditorStroke(
-                                                points = activeStrokePoints.toList(),
-                                                color = state.brushColor,
-                                                alpha = state.brushStyle.alpha,
-                                                strokeWidthFraction = state.brushWidthFraction * state.brushStyle.widthMultiplier,
-                                            )
-                                            state = state.copy(strokes = state.strokes + newStroke)
-                                        }
-                                        activeStrokePoints.clear()
-                                    },
-                                )
-                            },
-                    ) {
+                                    )
+                                },
+                                onDragEnd = {
+                                    if (activeStrokePoints.size >= 2) {
+                                        val newStroke = EditorStroke(
+                                            points = activeStrokePoints.toList(),
+                                            color = state.brushColor,
+                                            alpha = state.brushStyle.alpha,
+                                            strokeWidthFraction = state.brushWidthFraction * state.brushStyle.widthMultiplier,
+                                        )
+                                        state = state.copy(strokes = state.strokes + newStroke)
+                                    }
+                                    activeStrokePoints.clear()
+                                },
+                            )
+                        }
+
+                        EditorTool.ERASE -> Modifier.pointerInput(state.activeTool, state.eraseBrushWidthFraction) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    activeErasePoints.clear()
+                                    activeErasePoints.add(
+                                        Offset(
+                                            (offset.x / size.width).coerceIn(0f, 1f),
+                                            (offset.y / size.height).coerceIn(0f, 1f),
+                                        )
+                                    )
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    activeErasePoints.add(
+                                        Offset(
+                                            (change.position.x / size.width).coerceIn(0f, 1f),
+                                            (change.position.y / size.height).coerceIn(0f, 1f),
+                                        )
+                                    )
+                                },
+                                onDragEnd = {
+                                    if (activeErasePoints.size >= 2) {
+                                        val maskStroke = EditorStroke(
+                                            points = activeErasePoints.toList(),
+                                            color = AmoledPalette.Error,
+                                            alpha = 0.55f,
+                                            strokeWidthFraction = state.eraseBrushWidthFraction,
+                                        )
+                                        state = state.copy(eraseStrokes = state.eraseStrokes + maskStroke)
+                                    }
+                                    activeErasePoints.clear()
+                                },
+                            )
+                        }
+
+                        else -> Modifier.pointerInput(item.uriString) {
+                            detectTapGestures(
+                                onLongPress = { offset ->
+                                    triggerStickerExtraction(
+                                        PointF(
+                                            (offset.x / size.width).coerceIn(0f, 1f),
+                                            (offset.y / size.height).coerceIn(0f, 1f),
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    Canvas(modifier = Modifier.fillMaxSize().then(touchOverlayModifier)) {
                         fun drawNormalizedStroke(points: List<Offset>, color: Color, alpha: Float, widthFrac: Float) {
                             if (points.size < 2) return
                             val path = Path().apply {
@@ -308,8 +483,9 @@ fun EditorScreen(
                                 ),
                             )
                         }
-                        state.strokes.forEach { stroke ->
-                            drawNormalizedStroke(stroke.points, stroke.color, stroke.alpha, stroke.strokeWidthFraction)
+
+                        state.strokes.forEach { s ->
+                            drawNormalizedStroke(s.points, s.color, s.alpha, s.strokeWidthFraction)
                         }
                         if (activeStrokePoints.size >= 2) {
                             drawNormalizedStroke(
@@ -320,7 +496,20 @@ fun EditorScreen(
                             )
                         }
 
-                        // Crop guide frame when Crop tool is selected
+                        // Erase mask preview overlay
+                        state.eraseStrokes.forEach { s ->
+                            drawNormalizedStroke(s.points, AmoledPalette.Error, 0.55f, s.strokeWidthFraction)
+                        }
+                        if (activeErasePoints.size >= 2) {
+                            drawNormalizedStroke(
+                                activeErasePoints,
+                                AmoledPalette.Error,
+                                0.55f,
+                                state.eraseBrushWidthFraction,
+                            )
+                        }
+
+                        // Crop guide frame
                         if (state.activeTool == EditorTool.CROP) {
                             val left = state.cropLeft * size.width
                             val top = state.cropTop * size.height
@@ -389,27 +578,39 @@ fun EditorScreen(
                         )
                     }
                 }
+
+                if (isProcessingAi) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(AmoledPalette.Scrim.copy(alpha = 0.65f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(color = AmoledPalette.Primary)
+                            Text(processingLabel, style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                        }
+                    }
+                }
             }
 
-            // Phase 2 AI Action Chips matching code.html
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-            ) {
-                Phase2Chip("Copy Sticker (P2)") {
-                    scope.launch {
-                        val res = Phase2Registry.stickerExtractor.extractAtPoint(item.uri, android.graphics.PointF(0.5f, 0.5f))
-                        if (res is Phase2Result.NotImplemented) onNotify(res.detail)
+            // Phase 2 live AI action chips
+            if (!item.isVideo) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    Phase2Chip("Copy Sticker") { triggerStickerExtraction(PointF(0.5f, 0.5f)) }
+                    Phase2Chip("Remove BG") { triggerRemoveBg() }
+                    Phase2Chip("Smart Erase") { state = state.copy(activeTool = EditorTool.ERASE) }
+                    if (bitmapUndoStack.isNotEmpty()) {
+                        Phase2Chip("Undo AI") {
+                            workingBaseBitmap = bitmapUndoStack.removeAt(bitmapUndoStack.lastIndex)
+                        }
                     }
-                }
-                Phase2Chip("Remove BG (P2)") {
-                    scope.launch {
-                        val res = Phase2Registry.backgroundRemover.removeBackground(item.uri)
-                        if (res is Phase2Result.NotImplemented) onNotify(res.detail)
-                    }
-                }
-                Phase2Chip("Erase (P2)") {
-                    onNotify("Smart Object Erase is wired via Phase2Registry.objectEraser (Phase 2)")
                 }
             }
         }
@@ -424,37 +625,36 @@ fun EditorScreen(
                 .padding(12.dp),
         ) {
             when (state.activeTool) {
-                EditorTool.CROP -> CropControls(
-                    state = state,
-                    onUpdate = { state = it },
-                )
-                EditorTool.ADJUST -> AdjustControls(
-                    state = state,
-                    onUpdate = { state = it },
-                )
+                EditorTool.CROP -> CropControls(state = state, onUpdate = { state = it })
+                EditorTool.ADJUST -> AdjustControls(state = state, onUpdate = { state = it })
                 EditorTool.TEXT -> TextControls(
                     state = state,
                     onAddText = { showTextDialog = true },
                     onUpdate = { state = it },
                 )
-                EditorTool.DRAW -> DrawControls(
+                EditorTool.DRAW -> DrawControls(state = state, onUpdate = { state = it })
+                EditorTool.ERASE -> EraseControls(
+                    isVideo = item.isVideo,
                     state = state,
+                    canUndoApplied = bitmapUndoStack.isNotEmpty(),
                     onUpdate = { state = it },
+                    onApplyErase = ::applySmartErase,
+                    onUndoApplied = {
+                        if (bitmapUndoStack.isNotEmpty()) {
+                            workingBaseBitmap = bitmapUndoStack.removeAt(bitmapUndoStack.lastIndex)
+                        }
+                    },
                 )
-                EditorTool.TRIM -> TrimControls(
-                    item = item,
-                    state = state,
-                    onUpdate = { state = it },
-                )
+                EditorTool.TRIM -> TrimControls(item = item, state = state, onUpdate = { state = it })
             }
         }
 
-        // Bottom 5-tool bar matching code.html
+        // Bottom tool bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             EditorTool.entries.forEach { tool ->
                 val selected = state.activeTool == tool
@@ -500,6 +700,222 @@ fun EditorScreen(
             },
         )
     }
+
+    stickerPreview?.let { sticker ->
+        StickerPreviewDialog(
+            sticker = sticker,
+            onDismiss = { stickerPreview = null },
+            onCopy = {
+                scope.launch {
+                    val res = Phase2Registry.stickerExtractor.copyStickerToClipboard(sticker)
+                    when (res) {
+                        is Phase2Result.Success -> onNotify("Sticker copied to clipboard (PNG)")
+                        is Phase2Result.Unavailable -> onNotify(res.reason)
+                        is Phase2Result.NotImplemented -> onNotify(res.detail)
+                    }
+                    stickerPreview = null
+                }
+            },
+            onShare = {
+                scope.launch {
+                    val extractor = Phase2Registry.stickerExtractor as? OnDeviceStickerExtractor
+                    extractor?.shareSticker(sticker)
+                        ?.onFailure { onNotify("Share failed: ${it.message}") }
+                    stickerPreview = null
+                }
+            },
+        )
+    }
+
+    removeBgPreview?.let { cutout ->
+        RemoveBgPreviewDialog(
+            originalUri = item.uri,
+            cutout = cutout,
+            onDismiss = { removeBgPreview = null },
+            onApplyToCanvas = {
+                bitmapUndoStack.add(workingBaseBitmap)
+                workingBaseBitmap = cutout
+                removeBgPreview = null
+                onNotify("Background removed on canvas — tap Save to export PNG")
+            },
+            onSavePng = {
+                scope.launch {
+                    val res = Phase2Registry.backgroundRemover.exportTransparentPng(cutout, item.displayName)
+                    removeBgPreview = null
+                    when (res) {
+                        is Phase2Result.Success -> onSaved(res.value)
+                        is Phase2Result.Unavailable -> onNotify(res.reason)
+                        is Phase2Result.NotImplemented -> onNotify(res.detail)
+                    }
+                }
+            },
+        )
+    }
+}
+
+private fun buildEraseMaskBitmap(width: Int, height: Int, strokes: List<EditorStroke>): Bitmap {
+    val mask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(mask)
+    val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = AndroidPaint.Style.STROKE
+        strokeCap = AndroidPaint.Cap.ROUND
+        strokeJoin = AndroidPaint.Join.ROUND
+    }
+    strokes.forEach { stroke ->
+        if (stroke.points.size < 2) return@forEach
+        val path = AndroidPath().apply {
+            val first = stroke.points.first()
+            moveTo(first.x * width, first.y * height)
+            stroke.points.drop(1).forEach { pt -> lineTo(pt.x * width, pt.y * height) }
+        }
+        paint.strokeWidth = (stroke.strokeWidthFraction * width).coerceAtLeast(10f)
+        canvas.drawPath(path, paint)
+    }
+    return mask
+}
+
+@Composable
+private fun CheckerboardBackground(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val cell = 14.dp.toPx()
+        val cols = (size.width / cell).toInt() + 1
+        val rows = (size.height / cell).toInt() + 1
+        val light = Color(0xFF2F2F2F)
+        val dark = Color(0xFF1E1E1E)
+        for (r in 0..rows) {
+            for (c in 0..cols) {
+                drawRect(
+                    color = if ((r + c) % 2 == 0) light else dark,
+                    topLeft = Offset(c * cell, r * cell),
+                    size = Size(cell, cell),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StickerPreviewDialog(
+    sticker: ExtractedSticker,
+    onDismiss: () -> Unit,
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AmoledPalette.SurfaceContainer,
+        title = { Text("Sticker Ready", color = AmoledPalette.OnSurface) },
+        text = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp)
+                    .clip(RoundedCornerShape(AmoledRadius.Md))
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), RoundedCornerShape(AmoledRadius.Md)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                Image(
+                    bitmap = sticker.bitmap.asImageBitmap(),
+                    contentDescription = "Extracted sticker preview",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(12.dp),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onCopy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmoledPalette.Primary,
+                    contentColor = AmoledPalette.OnPrimary,
+                ),
+            ) { Text("Copy PNG") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onShare) { Text("Share", color = AmoledPalette.Primary) }
+                TextButton(onClick = onDismiss) { Text("Close", color = AmoledPalette.OnSurfaceVariant) }
+            }
+        },
+    )
+}
+
+@Composable
+private fun RemoveBgPreviewDialog(
+    originalUri: Uri,
+    cutout: Bitmap,
+    onDismiss: () -> Unit,
+    onApplyToCanvas: () -> Unit,
+    onSavePng: () -> Unit,
+) {
+    var showOriginal by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AmoledPalette.SurfaceContainer,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Remove BG Preview", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = if (showOriginal) "Original" else "Cutout",
+                    style = MonoSmTextStyle,
+                    color = AmoledPalette.Primary,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(AmoledPalette.PrimaryContainer)
+                        .clickable { showOriginal = !showOriginal }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        },
+        text = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(240.dp)
+                    .clip(RoundedCornerShape(AmoledRadius.Md))
+                    .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                if (showOriginal) {
+                    AsyncImage(
+                        model = originalUri,
+                        contentDescription = "Original",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(8.dp),
+                    )
+                } else {
+                    Image(
+                        bitmap = cutout.asImageBitmap(),
+                        contentDescription = "Background removed preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(8.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSavePng,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmoledPalette.Primary,
+                    contentColor = AmoledPalette.OnPrimary,
+                ),
+            ) { Text("Save PNG") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onApplyToCanvas) { Text("Edit", color = AmoledPalette.Primary) }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = AmoledPalette.OnSurfaceVariant) }
+            }
+        },
+    )
 }
 
 @Composable
@@ -514,6 +930,72 @@ private fun Phase2Chip(label: String, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
     )
+}
+
+@Composable
+private fun EraseControls(
+    isVideo: Boolean,
+    state: EditorState,
+    canUndoApplied: Boolean,
+    onUpdate: (EditorState) -> Unit,
+    onApplyErase: () -> Unit,
+    onUndoApplied: () -> Unit,
+) {
+    if (isVideo) {
+        Text(
+            text = "Smart Object Erase works on photos. Use Trim for videos.",
+            style = MaterialTheme.typography.bodySmall,
+            color = AmoledPalette.OnSurfaceVariant,
+        )
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "Paint over an object to remove it locally via inpainting.",
+            style = MaterialTheme.typography.bodySmall,
+            color = AmoledPalette.OnSurfaceVariant,
+        )
+        LabeledSlider("Brush", state.eraseBrushWidthFraction, 0.02f..0.10f) {
+            onUpdate(state.copy(eraseBrushWidthFraction = it))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        if (state.eraseStrokes.isNotEmpty()) {
+                            onUpdate(state.copy(eraseStrokes = state.eraseStrokes.dropLast(1)))
+                        } else if (canUndoApplied) {
+                            onUndoApplied()
+                        }
+                    },
+                    enabled = state.eraseStrokes.isNotEmpty() || canUndoApplied,
+                ) {
+                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+                OutlinedButton(
+                    onClick = { onUpdate(state.copy(eraseStrokes = emptyList())) },
+                    enabled = state.eraseStrokes.isNotEmpty(),
+                ) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = AmoledPalette.Error, modifier = Modifier.size(16.dp))
+                }
+            }
+            Button(
+                onClick = onApplyErase,
+                enabled = state.eraseStrokes.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmoledPalette.Primary,
+                    contentColor = AmoledPalette.OnPrimary,
+                ),
+            ) {
+                Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Text(" Apply Erase", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
 }
 
 @Composable

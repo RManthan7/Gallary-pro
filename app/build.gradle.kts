@@ -90,6 +90,11 @@ dependencies {
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.coroutines.play.services)
+
+    // Thin Play Services ML Kit clients (no oversized bundled native blobs)
+    implementation(libs.play.services.mlkit.face.detection)
+    implementation(libs.play.services.mlkit.subject.segmentation)
 
     implementation(libs.coil.compose)
     implementation(libs.coil.video)

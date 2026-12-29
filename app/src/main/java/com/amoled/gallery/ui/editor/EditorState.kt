@@ -9,6 +9,7 @@ enum class EditorTool(val label: String) {
     ADJUST("Adjust"),
     TEXT("Text"),
     DRAW("Draw"),
+    ERASE("Erase"),
     TRIM("Trim"),
 }
 
@@ -91,10 +92,21 @@ data class EditorState(
     val brushColor: Color = AmoledPalette.Primary,
     val brushWidthFraction: Float = 0.012f,
     val strokes: List<EditorStroke> = emptyList(),
+    // Smart Object Erase brush mask
+    val eraseBrushWidthFraction: Float = 0.045f,
+    val eraseStrokes: List<EditorStroke> = emptyList(),
     // Video Trim
     val trimStartFraction: Float = 0f,
     val trimEndFraction: Float = 1f,
 ) {
+    val hasVisualEdits: Boolean
+        get() = cropPreset != CropPreset.FREE ||
+            cropLeft != 0f || cropTop != 0f || cropRight != 1f || cropBottom != 1f ||
+            rotationDegrees != 0 || flipHorizontal || flipVertical ||
+            brightness != 0f || contrast != 1f || saturation != 1f || temperature != 0f ||
+            textOverlays.isNotEmpty() || strokes.isNotEmpty() || eraseStrokes.isNotEmpty() ||
+            trimStartFraction != 0f || trimEndFraction != 1f
+
     companion object {
         val ColorSwatches = listOf(
             Color(0xFF00F0FF), // AMOLED Cyan Primary

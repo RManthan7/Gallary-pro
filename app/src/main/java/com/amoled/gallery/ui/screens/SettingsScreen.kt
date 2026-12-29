@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.StartupTab
+import com.amoled.gallery.phase2.FaceScanProgress
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
@@ -40,6 +41,8 @@ import java.util.Locale
 fun SettingsScreen(
     settings: GallerySettings,
     cacheSizeLabel: String,
+    faceClusterCount: Int,
+    faceScanProgress: FaceScanProgress,
     onBack: () -> Unit,
     onGooglePhotosBackupChange: (Boolean) -> Unit,
     onOnThisDayChange: (Boolean) -> Unit,
@@ -48,6 +51,8 @@ fun SettingsScreen(
     onSecureSharingChange: (Boolean) -> Unit,
     onConvertHeifChange: (Boolean) -> Unit,
     onAutoGroupFacesP2Change: (Boolean) -> Unit,
+    onScanFacesNow: () -> Unit,
+    onClearFaceIndex: () -> Unit,
     onGridColumnsChange: (Int) -> Unit,
     onDefaultStartupTabChange: (StartupTab) -> Unit,
     onCacheLimitChange: (Float) -> Unit,
@@ -61,7 +66,7 @@ fun SettingsScreen(
         contentPadding = PaddingValues(AmoledSpacing.PageMargin),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Header matching code.html
+        // Header
         item {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -89,7 +94,7 @@ fun SettingsScreen(
             }
         }
 
-        // Main Preferences Card matching every option in code.html + prompt
+        // Main Preferences Card
         item {
             Column(
                 modifier = Modifier
@@ -162,10 +167,48 @@ fun SettingsScreen(
 
                 ToggleSettingRow(
                     title = "Auto-group Faces & HD (P2)",
-                    subtitle = "Phase 2 on-device ML stub preference",
+                    subtitle = if (faceScanProgress.isRunning) {
+                        "Indexing ${faceScanProgress.processedCount}/${faceScanProgress.totalCount} (${faceScanProgress.engineLabel})"
+                    } else {
+                        "$faceClusterCount people grouped locally (ML Kit + offline fallback)"
+                    },
                     checked = settings.autoGroupFacesAndHdP2,
                     onCheckedChange = onAutoGroupFacesP2Change,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(AmoledPalette.PrimaryContainer)
+                            .clickable(enabled = !faceScanProgress.isRunning, onClick = onScanFacesNow)
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (faceScanProgress.isRunning) "Scanning..." else "Scan Faces Now",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AmoledPalette.OnPrimaryContainer,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+                            .clickable(onClick = onClearFaceIndex)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Reset",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AmoledPalette.OnSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
 
@@ -189,10 +232,9 @@ fun SettingsScreen(
                     Text("Grid columns", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(3, 4, 5).forEach { cols ->
-                            val selected = settings.gridColumns == cols
                             ChoicePill(
                                 label = cols.toString(),
-                                selected = selected,
+                                selected = settings.gridColumns == cols,
                                 onClick = { onGridColumnsChange(cols) },
                             )
                         }

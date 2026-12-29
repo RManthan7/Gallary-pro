@@ -8,6 +8,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.amoled.gallery.data.MediaStoreRepository
 import com.amoled.gallery.data.SettingsRepository
+import com.amoled.gallery.phase2.Phase2Registry
 
 /**
  * Lightweight Application subclass configuring Coil memory/disk caches
@@ -25,6 +26,7 @@ class GalleryApp : Application(), ImageLoaderFactory {
         super.onCreate()
         settingsRepository = SettingsRepository(this)
         mediaStoreRepository = MediaStoreRepository(this)
+        Phase2Registry.initialize(this)
     }
 
     override fun newImageLoader(): ImageLoader {

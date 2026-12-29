@@ -80,10 +80,15 @@ object MediaEditorExporter {
         item: MediaItem,
         state: EditorState,
         convertHeifToJpeg: Boolean,
+        overrideBaseBitmap: Bitmap? = null,
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
-            val source = HeifConverter.decodeBitmap(context, item.uri)
-                ?: throw IllegalStateException("Could not decode image for export")
+            val source = if (overrideBaseBitmap != null) {
+                overrideBaseBitmap.copy(Bitmap.Config.ARGB_8888, true)
+            } else {
+                HeifConverter.decodeBitmap(context, item.uri)
+                    ?: throw IllegalStateException("Could not decode image for export")
+            }
 
             // 1. Apply crop in normalized coordinates
             val left = (state.cropLeft.coerceIn(0f, 0.9f) * source.width).toInt()
@@ -170,7 +175,8 @@ object MediaEditorExporter {
                 )
             }
 
-            val useJpeg = convertHeifToJpeg || !item.mimeType.equals("image/png", ignoreCase = true)
+            val hasAlpha = overrideBaseBitmap?.hasAlpha() == true
+            val useJpeg = !hasAlpha && (convertHeifToJpeg || !item.mimeType.equals("image/png", ignoreCase = true))
             val ext = if (useJpeg) "jpg" else "png"
             val mime = if (useJpeg) "image/jpeg" else "image/png"
             val format = if (useJpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG

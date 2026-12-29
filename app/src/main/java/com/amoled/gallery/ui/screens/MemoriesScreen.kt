@@ -1,8 +1,10 @@
 package com.amoled.gallery.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -21,11 +24,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FaceRetouchingNatural
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -38,30 +43,40 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.amoled.gallery.data.CustomCollection
 import com.amoled.gallery.data.SmartCollectionType
 import com.amoled.gallery.data.SmartCollectionsEngine
-import com.amoled.gallery.phase2.Phase2Registry
+import com.amoled.gallery.phase2.FaceCluster
 import com.amoled.gallery.ui.GalleryUiState
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
+import java.io.File
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MemoriesScreen(
     state: GalleryUiState,
     onOpenSmartCollection: (SmartCollectionType) -> Unit,
     onOpenCustomCollection: (CustomCollection) -> Unit,
+    onOpenFaceCluster: (FaceCluster) -> Unit,
+    onScanFaces: () -> Unit,
+    onRenameFaceCluster: (clusterId: String, newName: String) -> Unit,
     onAddCustomCollection: (name: String, keyword: String) -> Unit,
     onRemoveCustomCollection: (CustomCollection) -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
-    val faceEngineAvailable = Phase2Registry.faceGroupingEngine.isAvailable
+    var renameTarget by remember { mutableStateOf<FaceCluster?>(null) }
+
+    val progress = state.faceScanProgress
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -73,7 +88,7 @@ fun MemoriesScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterMd),
     ) {
-        // People & Faces row wired to Phase 2 FaceGroupingEngine stub
+        // Real on-device People & Faces carousel
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -86,77 +101,170 @@ fun MemoriesScreen(
                         style = MaterialTheme.typography.titleMedium,
                         color = AmoledPalette.OnSurface,
                     )
-                    Text(
-                        text = if (faceEngineAvailable) "Active" else "Phase 2 stub",
-                        style = MonoSmTextStyle,
-                        color = AmoledPalette.Primary,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${state.faceClusters.size} recognized",
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.Primary,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Scan faces now",
+                            tint = AmoledPalette.Primary,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = !progress.isRunning, onClick = onScanFaces),
+                        )
+                    }
                 }
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val placeholders = listOf("M" to "Maya", "L" to "Liam", "A" to "Aria", "N" to "Noah")
-                    items(placeholders) { (initial, name) ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.clickable {
-                                onNotify("Face grouping runs in Phase 2 (stub interface ready)")
-                            },
+                if (progress.isRunning && progress.totalCount > 0) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = { (progress.processedCount.toFloat() / progress.totalCount).coerceIn(0f, 1f) },
+                            color = AmoledPalette.Primary,
+                            trackColor = AmoledPalette.SurfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Scanning ${progress.processedCount}/${progress.totalCount} (${progress.engineLabel})",
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.OnSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (state.faceClusters.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(AmoledRadius.Md))
+                            .background(AmoledPalette.SurfaceContainerLow)
+                            .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md))
+                            .clickable(onClick = onScanFaces)
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(AmoledPalette.PrimaryContainer),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(AmoledPalette.SurfaceContainerHigh)
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (initial == "M") AmoledPalette.Primary else AmoledPalette.OutlineVariant,
-                                        shape = CircleShape,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = initial,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = AmoledPalette.OnSurface,
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Outlined.FaceRetouchingNatural,
+                                contentDescription = null,
+                                tint = AmoledPalette.OnPrimaryContainer,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = name,
+                                text = "Scan faces on-device",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = AmoledPalette.OnSurface,
+                            )
+                            Text(
+                                text = "Tap to group photos by people locally (ML Kit + offline fallback).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AmoledPalette.OnSurfaceVariant,
                             )
                         }
                     }
-                    item {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.clickable {
-                                onNotify("Auto-group Faces uses Phase2Registry.faceGroupingEngine")
-                            },
-                        ) {
-                            Box(
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(state.faceClusters, key = { it.id }) { cluster ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(AmoledPalette.PrimaryContainer),
-                                contentAlignment = Alignment.Center,
+                                    .width(64.dp)
+                                    .combinedClickable(
+                                        onClick = { onOpenFaceCluster(cluster) },
+                                        onLongClick = { renameTarget = cluster },
+                                    ),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.FaceRetouchingNatural,
-                                    contentDescription = "Phase 2 Face Grouping",
-                                    tint = AmoledPalette.OnPrimaryContainer,
-                                    modifier = Modifier.size(20.dp),
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(AmoledPalette.SurfaceContainerHigh)
+                                        .border(1.5.dp, AmoledPalette.Primary, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    val avatarModel = cluster.cropPath?.let { File(it) } ?: cluster.coverUri
+                                    if (avatarModel != null) {
+                                        AsyncImage(
+                                            model = avatarModel,
+                                            contentDescription = cluster.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = cluster.displayName.take(1).uppercase(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = AmoledPalette.OnSurface,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = cluster.displayName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AmoledPalette.OnSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${cluster.itemUris.size}",
+                                    style = MonoSmTextStyle,
+                                    color = AmoledPalette.OnSurfaceVariant,
                                 )
                             }
-                            Text(
-                                text = "P2 ML",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AmoledPalette.Primary,
-                            )
+                        }
+                        item {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .width(64.dp)
+                                    .clickable {
+                                        if (!progress.isRunning) onScanFaces()
+                                        else onNotify("Scan already running")
+                                    },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(AmoledPalette.PrimaryContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = "Rescan",
+                                        tint = AmoledPalette.OnPrimaryContainer,
+                                    )
+                                }
+                                Text(
+                                    text = "Scan",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AmoledPalette.Primary,
+                                )
+                            }
                         }
                     }
+                    Text(
+                        text = "Tap a person to view photos · Long-press to rename",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                    )
                 }
             }
         }
@@ -285,7 +393,7 @@ fun MemoriesScreen(
             }
         }
 
-        // "+ Add Collection" button matching code.html
+        // "+ Add Collection" button
         item {
             Row(
                 modifier = Modifier
@@ -322,6 +430,54 @@ fun MemoriesScreen(
             },
         )
     }
+
+    renameTarget?.let { target ->
+        RenamePersonDialog(
+            currentName = target.displayName,
+            onDismiss = { renameTarget = null },
+            onConfirm = { newName ->
+                renameTarget = null
+                onRenameFaceCluster(target.id, newName)
+            },
+        )
+    }
+}
+
+@Composable
+private fun RenamePersonDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember(currentName) { mutableStateOf(currentName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AmoledPalette.SurfaceContainer,
+        title = { Text("Rename Person", color = AmoledPalette.OnSurface) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Name") },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (name.isNotBlank()) onConfirm(name) },
+                enabled = name.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmoledPalette.Primary,
+                    contentColor = AmoledPalette.OnPrimary,
+                ),
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+            }
+        },
+    )
 }
 
 @Composable
