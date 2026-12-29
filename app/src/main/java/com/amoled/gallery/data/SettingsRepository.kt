@@ -45,6 +45,8 @@ class SettingsRepository(private val context: Context) {
 
         val PIN_HASH = stringPreferencesKey("vault_pin_hash")
         val PIN_SALT = stringPreferencesKey("vault_pin_salt")
+        val SKETCH_CLOUD_ENDPOINT = stringPreferencesKey("sketch_cloud_endpoint")
+        val SKETCH_CLOUD_API_KEY = stringPreferencesKey("sketch_cloud_api_key")
     }
 
     val settingsFlow: Flow<GallerySettings> = context.galleryDataStore.data.map { prefs ->
@@ -84,6 +86,8 @@ class SettingsRepository(private val context: Context) {
             customCollections = collections,
             pinHash = prefs[Keys.PIN_HASH],
             pinSalt = prefs[Keys.PIN_SALT],
+            sketchCloudEndpoint = prefs[Keys.SKETCH_CLOUD_ENDPOINT].orEmpty(),
+            sketchCloudApiKey = prefs[Keys.SKETCH_CLOUD_API_KEY].orEmpty(),
         )
     }
 
@@ -192,6 +196,11 @@ class SettingsRepository(private val context: Context) {
     suspend fun clearVaultPin() = update { prefs ->
         prefs.remove(Keys.PIN_HASH)
         prefs.remove(Keys.PIN_SALT)
+    }
+
+    suspend fun saveSketchCloudConfig(endpoint: String, apiKey: String) = update { prefs ->
+        prefs[Keys.SKETCH_CLOUD_ENDPOINT] = endpoint.trim()
+        prefs[Keys.SKETCH_CLOUD_API_KEY] = apiKey.trim()
     }
 
     private suspend fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

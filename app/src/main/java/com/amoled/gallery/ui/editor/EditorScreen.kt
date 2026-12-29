@@ -87,11 +87,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.phase2.AutoEnhanceAnalyzer
+import com.amoled.gallery.phase2.DocumentScanResult
+import com.amoled.gallery.phase2.DocumentScannerHelper
 import com.amoled.gallery.phase2.ExtractedSticker
+import com.amoled.gallery.phase2.GeneratedPrompts
+import com.amoled.gallery.phase2.ImagePromptGenerator
 import com.amoled.gallery.phase2.InpaintingObjectEraser
 import com.amoled.gallery.phase2.OnDeviceStickerExtractor
 import com.amoled.gallery.phase2.Phase2Registry
 import com.amoled.gallery.phase2.Phase2Result
+import com.amoled.gallery.phase2.SketchRenderResult
+import com.amoled.gallery.phase2.SketchStyle
+import com.amoled.gallery.phase2.SketchToImageEngine
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
@@ -105,6 +112,9 @@ import kotlinx.coroutines.withContext
 fun EditorScreen(
     item: MediaItem,
     convertHeifToJpeg: Boolean,
+    ocrText: String = "",
+    sketchCloudEndpoint: String = "",
+    sketchCloudApiKey: String = "",
     onRequestBack: () -> Unit,
     onUnsavedChangesChanged: (Boolean) -> Unit,
     onSaved: (Uri) -> Unit,
@@ -130,6 +140,12 @@ fun EditorScreen(
     val bitmapUndoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
     val bitmapRedoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
 
+    // Sketch-to-Image studio state
+    var sketchStyle by remember(item.uriString) { mutableStateOf(SketchStyle.NEON_AMOLED) }
+    var sketchPrompt by remember(item.uriString) { mutableStateOf("") }
+    var sketchResult by remember { mutableStateOf<SketchRenderResult?>(null) }
+    val isCloudSketchReady = sketchCloudEndpoint.isNotBlank() && sketchCloudApiKey.isNotBlank()
+
     var isSaving by remember { mutableStateOf(false) }
     var isProcessingAi by remember { mutableStateOf(false) }
     var processingLabel by remember { mutableStateOf("") }
@@ -137,6 +153,8 @@ fun EditorScreen(
 
     var stickerPreview by remember { mutableStateOf<ExtractedSticker?>(null) }
     var removeBgPreview by remember { mutableStateOf<Bitmap?>(null) }
+    var generatedPrompts by remember { mutableStateOf<GeneratedPrompts?>(null) }
+    var docScanResult by remember { mutableStateOf<DocumentScanResult?>(null) }
 
     val hasUnsavedChanges = state.hasVisualEdits || workingBaseBitmap != null
     LaunchedEffect(hasUnsavedChanges) {
@@ -171,6 +189,56 @@ fun EditorScreen(
         }
     }
 
+    fun triggerSketchRender() {
+        if (item.isVideo || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = if (isCloudSketchReady) "Rendering via Cloud BYOK..." else "Rendering ${sketchStyle.label}..."
+            try {
+                val res = SketchToImageEngine.render(
+                    context = context,
+                    baseUri = item.uri,
+                    baseOverride = workingBaseBitmap,
+                    sketchStrokes = state.strokes,
+                    style = sketchStyle,
+                    promptText = sketchPrompt,
+                    cloudEndpoint = sketchCloudEndpoint,
+                    cloudApiKey = sketchCloudApiKey,
+                )
+                sketchResult = res
+            } catch (e: Exception) {
+                onNotify("Sketch render failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
+        }
+    }
+
+    fun triggerPromptGenerator() {
+        if (isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Generating image prompt..."
+            generatedPrompts = ImagePromptGenerator.generate(context, item, ocrText = ocrText)
+            isProcessingAi = false
+        }
+    }
+
+    fun triggerDocumentScan() {
+        if (item.isVideo || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Detecting document & OCR..."
+            try {
+                docScanResult = DocumentScannerHelper.scanDocument(context, item.uri)
+            } catch (e: Exception) {
+                onNotify("Doc scan failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
+        }
+    }
+
     fun triggerStickerExtraction(point: PointF) {
         if (item.isVideo || isProcessingAi) return
         scope.launch {
@@ -190,7 +258,7 @@ fun EditorScreen(
         if (item.isVideo || isProcessingAi) return
         scope.launch {
             isProcessingAi = true
-            processingLabel = "Removing background..."
+            processingLabel = "Refining subject mask..."
             val result = Phase2Registry.backgroundRemover.removeBackground(item.uri)
             isProcessingAi = false
             when (result) {
@@ -653,7 +721,10 @@ fun EditorScreen(
                     }
                     AiChip("Copy Sticker") { triggerStickerExtraction(PointF(0.5f, 0.5f)) }
                     AiChip("Remove BG") { triggerRemoveBg() }
+                    AiChip("Sketch AI") { state = state.copy(activeTool = EditorTool.DRAW) }
                     AiChip("Smart Erase") { state = state.copy(activeTool = EditorTool.ERASE) }
+                    AiChip("Prompt") { triggerPromptGenerator() }
+                    AiChip("Doc Scan") { triggerDocumentScan() }
                     if (bitmapUndoStack.isNotEmpty()) {
                         AiChip("Undo AI") {
                             bitmapRedoStack.add(workingBaseBitmap)
@@ -690,6 +761,12 @@ fun EditorScreen(
                 EditorTool.DRAW -> DrawControls(
                     state = state,
                     canRedo = drawRedoStack.isNotEmpty(),
+                    sketchStyle = sketchStyle,
+                    sketchPrompt = sketchPrompt,
+                    isCloudConfigured = isCloudSketchReady,
+                    onSelectSketchStyle = { sketchStyle = it },
+                    onSketchPromptChange = { sketchPrompt = it },
+                    onRenderSketch = ::triggerSketchRender,
                     onUpdate = { state = it },
                     onUndo = {
                         if (state.strokes.isNotEmpty()) {
@@ -835,20 +912,20 @@ fun EditorScreen(
     }
 
     removeBgPreview?.let { cutout ->
-        RemoveBgPreviewDialog(
+        RemoveBgStudioDialog(
             originalUri = item.uri,
             cutout = cutout,
             onDismiss = { removeBgPreview = null },
-            onApplyToCanvas = {
+            onApplyToCanvas = { composited ->
                 bitmapUndoStack.add(workingBaseBitmap)
                 bitmapRedoStack.clear()
-                workingBaseBitmap = cutout
+                workingBaseBitmap = composited
                 removeBgPreview = null
-                onNotify("Background removed on canvas — tap Save to export PNG")
+                onNotify("Cutout applied — tap Save to export PNG")
             },
-            onSavePng = {
+            onSavePng = { composited ->
                 scope.launch {
-                    val res = Phase2Registry.backgroundRemover.exportTransparentPng(cutout, item.displayName)
+                    val res = Phase2Registry.backgroundRemover.exportTransparentPng(composited, item.displayName)
                     removeBgPreview = null
                     when (res) {
                         is Phase2Result.Success -> onSaved(res.value)
@@ -857,6 +934,48 @@ fun EditorScreen(
                     }
                 }
             },
+        )
+    }
+
+    sketchResult?.let { rendered ->
+        SketchResultDialog(
+            result = rendered,
+            onDismiss = { sketchResult = null },
+            onApplyToCanvas = {
+                bitmapUndoStack.add(workingBaseBitmap)
+                bitmapRedoStack.clear()
+                workingBaseBitmap = rendered.bitmap
+                state = state.copy(strokes = emptyList())
+                sketchResult = null
+                onNotify("Applied ${rendered.sourceLabel}")
+            },
+        )
+    }
+
+    generatedPrompts?.let { prompts ->
+        PromptGeneratorDialog(
+            prompts = prompts,
+            onDismiss = { generatedPrompts = null },
+            onCopied = onNotify,
+        )
+    }
+
+    docScanResult?.let { scan ->
+        DocumentScanDialog(
+            result = scan,
+            onDismiss = { docScanResult = null },
+            onSaveCropped = { bitmap ->
+                scope.launch {
+                    val res = Phase2Registry.backgroundRemover.exportTransparentPng(bitmap, "DOC_${item.displayName}")
+                    docScanResult = null
+                    when (res) {
+                        is Phase2Result.Success -> onSaved(res.value)
+                        is Phase2Result.Unavailable -> onNotify(res.reason)
+                        is Phase2Result.NotImplemented -> onNotify(res.detail)
+                    }
+                }
+            },
+            onCopied = onNotify,
         )
     }
 }
@@ -1279,12 +1398,19 @@ private fun TextControls(
 private fun DrawControls(
     state: EditorState,
     canRedo: Boolean,
+    sketchStyle: SketchStyle,
+    sketchPrompt: String,
+    isCloudConfigured: Boolean,
+    onSelectSketchStyle: (SketchStyle) -> Unit,
+    onSketchPromptChange: (String) -> Unit,
+    onRenderSketch: () -> Unit,
     onUpdate: (EditorState) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClear: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Row 1: Brush styles + Undo/Redo/Clear
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1301,28 +1427,34 @@ private fun DrawControls(
                             .clip(CircleShape)
                             .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
                             .clickable { onUpdate(state.copy(brushStyle = style)) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
             }
             Row {
-                IconButton(onClick = onUndo, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onUndo, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo stroke", tint = if (state.strokes.isNotEmpty()) AmoledPalette.OnSurface else AmoledPalette.Outline)
                 }
-                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo stroke", tint = if (canRedo) AmoledPalette.OnSurface else AmoledPalette.Outline)
                 }
-                IconButton(onClick = onClear, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onClear, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear strokes", tint = if (state.strokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline)
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+
+        // Row 2: Color swatches + brush size slider
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             EditorState.ColorSwatches.forEach { swatch ->
                 val selected = state.brushColor == swatch
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
                         .background(swatch)
                         .border(
@@ -1333,9 +1465,71 @@ private fun DrawControls(
                         .clickable { onUpdate(state.copy(brushColor = swatch)) },
                 )
             }
+            Slider(
+                value = state.brushWidthFraction,
+                onValueChange = { onUpdate(state.copy(brushWidthFraction = it)) },
+                valueRange = 0.005f..0.035f,
+                colors = SliderDefaults.colors(
+                    thumbColor = AmoledPalette.Primary,
+                    activeTrackColor = AmoledPalette.Primary,
+                    inactiveTrackColor = AmoledPalette.SurfaceContainerHigh,
+                ),
+                modifier = Modifier.weight(1f),
+            )
         }
-        LabeledSlider("Size", state.brushWidthFraction, 0.005f..0.035f) {
-            onUpdate(state.copy(brushWidthFraction = it))
+
+        // Row 3: Sketch-to-Image style strip
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SketchStyle.entries.forEach { style ->
+                val selected = sketchStyle == style
+                Text(
+                    text = style.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnPrimaryContainer,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (selected) AmoledPalette.Primary else AmoledPalette.PrimaryContainer)
+                        .clickable { onSelectSketchStyle(style) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+
+        // Row 4: Optional prompt guidance + mode badge + Render button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = sketchPrompt,
+                onValueChange = onSketchPromptChange,
+                placeholder = { Text("Optional prompt...", style = MaterialTheme.typography.bodySmall) },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = AmoledPalette.OnSurface),
+                modifier = Modifier.weight(1f),
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(AmoledPalette.Primary)
+                        .clickable(onClick = onRenderSketch)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Render", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnPrimary)
+                }
+                Text(
+                    text = if (isCloudConfigured) "BYOK" else "Local",
+                    style = MonoSmTextStyle.copy(fontSize = 9.sp),
+                    color = AmoledPalette.Primary,
+                )
+            }
         }
     }
 }

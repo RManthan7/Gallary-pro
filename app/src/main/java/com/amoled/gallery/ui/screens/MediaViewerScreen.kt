@@ -363,13 +363,13 @@ fun MediaViewerScreen(
                     }
                 }
 
-                // Bottom pill action bar: Edit · Share · Trash · Info
+                // Refined AMOLED glass pill action bar: Edit · Share · Trash · Info
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(CircleShape)
                         .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.94f))
-                        .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+                        .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.25f), CircleShape)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly,

@@ -17,16 +17,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.StartupTab
@@ -56,16 +66,19 @@ fun SettingsScreen(
     onConvertHeifChange: (Boolean) -> Unit,
     onAutoGroupFacesP2Change: (Boolean) -> Unit,
     onScanFacesNow: () -> Unit,
+    onReIndexFacesNow: () -> Unit,
     onClearFaceIndex: () -> Unit,
     onScanOcrNow: () -> Unit,
     onClearOcrIndex: () -> Unit,
     onOpenCleaner: () -> Unit,
+    onSaveSketchCloudConfig: (endpoint: String, apiKey: String) -> Unit,
     onGridColumnsChange: (Int) -> Unit,
     onDefaultStartupTabChange: (StartupTab) -> Unit,
     onCacheLimitChange: (Float) -> Unit,
     onClearCache: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var showByokDialog by remember { mutableStateOf(false) }
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -204,6 +217,7 @@ fun SettingsScreen(
                         onClick = onScanFacesNow,
                         modifier = Modifier.weight(1f),
                     )
+                    SecondaryPill("Re-index", onClick = onReIndexFacesNow)
                     SecondaryPill("Reset", onClick = onClearFaceIndex)
                 }
 
@@ -249,6 +263,27 @@ fun SettingsScreen(
                     Text("Duplicate & Blurry Cleaner", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
                     Text(
                         text = if (cleanerFlaggedCount > 0) "$cleanerFlaggedCount flagged" else "Open",
+                        style = MonoSmTextStyle,
+                        color = AmoledPalette.Primary,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AmoledRadius.Sm))
+                        .background(AmoledPalette.SurfaceContainerHigh)
+                        .clickable { showByokDialog = true }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sketch-to-Image Cloud (BYOK)", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                        Text("Optional API fallback; works offline by default", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                    }
+                    Text(
+                        text = if (settings.hasSketchCloudConfigured) "Active" else "Local only",
                         style = MonoSmTextStyle,
                         color = AmoledPalette.Primary,
                     )
@@ -355,6 +390,58 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showByokDialog) {
+        var endpoint by remember(settings.sketchCloudEndpoint) { mutableStateOf(settings.sketchCloudEndpoint) }
+        var apiKey by remember(settings.sketchCloudApiKey) { mutableStateOf(settings.sketchCloudApiKey) }
+        AlertDialog(
+            onDismissRequest = { showByokDialog = false },
+            containerColor = AmoledPalette.SurfaceContainer,
+            title = { Text("Sketch-to-Image Cloud (BYOK)", color = AmoledPalette.OnSurface) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Leave blank to stay 100% on-device. Keys are stored only locally on your phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = endpoint,
+                        onValueChange = { endpoint = it },
+                        label = { Text("HTTPS Endpoint URL") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showByokDialog = false
+                        onSaveSketchCloudConfig(endpoint, apiKey)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AmoledPalette.Primary,
+                        contentColor = AmoledPalette.OnPrimary,
+                    ),
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showByokDialog = false
+                        onSaveSketchCloudConfig("", "")
+                    },
+                ) { Text("Use Local Only", color = AmoledPalette.OnSurfaceVariant) }
+            },
+        )
     }
 }
 

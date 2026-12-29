@@ -15,22 +15,31 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.data.SmartCollectionType
+import com.amoled.gallery.phase2.FaceCluster
 import com.amoled.gallery.ui.GalleryDestination
 import com.amoled.gallery.ui.components.EmptyGalleryState
 import com.amoled.gallery.ui.components.MediaGridTile
 import com.amoled.gallery.ui.theme.AmoledPalette
+import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
 
@@ -41,14 +50,18 @@ fun CollectionDetailScreen(
     gridColumns: Int,
     selectedUris: Set<String>,
     selectMode: Boolean,
+    allPeopleClusters: List<FaceCluster> = emptyList(),
     onBack: () -> Unit,
     onTapItem: (MediaItem) -> Unit,
     onLongPressItem: (MediaItem) -> Unit,
+    onMoveItemFromPerson: ((sourceClusterId: String, targetClusterId: String?, item: MediaItem) -> Unit)? = null,
     onRestoreAll: () -> Unit,
     onEmptyTrash: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isTrash = detail.smartType == SmartCollectionType.TRASH
+    val faceClusterId = detail.faceClusterId
+    var moveCandidate by remember { mutableStateOf<MediaItem?>(null) }
 
     Column(
         modifier = modifier
@@ -110,6 +123,15 @@ fun CollectionDetailScreen(
             }
         }
 
+        if (faceClusterId != null && onMoveItemFromPerson != null && items.isNotEmpty()) {
+            Text(
+                text = "Long-press a photo to mark \"Not This Person / Move\"",
+                style = MaterialTheme.typography.bodySmall,
+                color = AmoledPalette.OnSurfaceVariant,
+                modifier = Modifier.padding(horizontal = AmoledSpacing.PageMargin, vertical = 2.dp),
+            )
+        }
+
         if (items.isEmpty()) {
             EmptyGalleryState(
                 title = "Nothing in ${detail.title}",
@@ -126,21 +148,83 @@ fun CollectionDetailScreen(
                 contentPadding = PaddingValues(
                     start = AmoledSpacing.PageMargin,
                     end = AmoledSpacing.PageMargin,
+                    top = 6.dp,
                     bottom = 32.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterXs),
                 verticalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterXs),
             ) {
-                items(items, key = { it.uri.toString() }) { item ->
+                items(items, key = { it.uriString }) { item ->
                     MediaGridTile(
                         item = item,
-                        isSelected = selectedUris.contains(item.uri.toString()),
+                        isSelected = selectedUris.contains(item.uriString),
                         selectMode = selectMode,
                         onTap = { onTapItem(item) },
-                        onLongPress = { onLongPressItem(item) },
+                        onLongPress = {
+                            if (faceClusterId != null && onMoveItemFromPerson != null) {
+                                moveCandidate = item
+                            } else {
+                                onLongPressItem(item)
+                            }
+                        },
                     )
                 }
             }
         }
+    }
+
+    val candidate = moveCandidate
+    if (candidate != null && faceClusterId != null && onMoveItemFromPerson != null) {
+        val otherPeople = allPeopleClusters.filter { it.id != faceClusterId }
+        AlertDialog(
+            onDismissRequest = { moveCandidate = null },
+            containerColor = AmoledPalette.SurfaceContainer,
+            title = { Text("Not ${detail.title}?", color = AmoledPalette.OnSurface) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Move \"${candidate.displayName}\" to another person or split it out.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(AmoledRadius.Sm))
+                            .background(AmoledPalette.PrimaryContainer)
+                            .clickable {
+                                moveCandidate = null
+                                onMoveItemFromPerson(faceClusterId, null, candidate)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Create new person group", color = AmoledPalette.OnPrimaryContainer)
+                    }
+                    otherPeople.forEach { person ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AmoledRadius.Sm))
+                                .background(AmoledPalette.SurfaceContainerHigh)
+                                .clickable {
+                                    moveCandidate = null
+                                    onMoveItemFromPerson(faceClusterId, person.id, candidate)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Move to ${person.displayName}", color = AmoledPalette.OnSurface)
+                            Text("${person.itemUris.size}", style = MonoSmTextStyle, color = AmoledPalette.Primary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { moveCandidate = null }) {
+                    Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+                }
+            },
+        )
     }
 }

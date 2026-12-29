@@ -11,10 +11,12 @@ import coil.memory.MemoryCache
 import com.amoled.gallery.data.MediaStoreRepository
 import com.amoled.gallery.data.SettingsRepository
 import com.amoled.gallery.phase2.Phase2Registry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 /**
  * Lightweight Application subclass for Gallary.
- * Tunes Coil memory/disk caches for low/mid-RAM devices and trims on memory pressure.
+ * Caps Coil thumbnail memory and bounds decode concurrency to eliminate OOMs and ANRs on large galleries.
  */
 class GalleryApp : Application(), ImageLoaderFactory {
 
@@ -31,14 +33,19 @@ class GalleryApp : Application(), ImageLoaderFactory {
         Phase2Registry.initialize(this)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun newImageLoader(): ImageLoader {
+        val boundedDecode = Dispatchers.IO.limitedParallelism(2)
         return ImageLoader.Builder(this)
             .components {
                 add(VideoFrameDecoder.Factory())
             }
+            .fetcherDispatcher(boundedDecode)
+            .decoderDispatcher(boundedDecode)
+            .transformationDispatcher(boundedDecode)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.18) // Lean footprint for mid/low-RAM devices
+                    .maxSizePercent(0.16) // Extra headroom for on-device AI/Editor bitmaps
                     .strongReferencesEnabled(true)
                     .build()
             }
@@ -48,8 +55,8 @@ class GalleryApp : Application(), ImageLoaderFactory {
                     .maxSizeBytes(512L * 1024L * 1024L)
                     .build()
             }
-            .allowRgb565(true) // Halves decoded thumbnail memory for opaque photos
-            .crossfade(100)
+            .allowRgb565(true)
+            .crossfade(90)
             .respectCacheHeaders(false)
             .build()
     }

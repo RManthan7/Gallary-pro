@@ -29,7 +29,14 @@ data class GallerySettings(
     // Optional vault PIN (SHA-256 salted hash stored locally)
     val pinHash: String? = null,
     val pinSalt: String? = null,
+
+    // Optional BYOK Sketch-to-Image cloud fallback (empty = strictly on-device)
+    val sketchCloudEndpoint: String = "",
+    val sketchCloudApiKey: String = "",
 ) {
     val hasPinConfigured: Boolean
         get() = !pinHash.isNullOrBlank() && !pinSalt.isNullOrBlank()
+
+    val hasSketchCloudConfigured: Boolean
+        get() = sketchCloudEndpoint.isNotBlank() && sketchCloudApiKey.isNotBlank()
 }

@@ -3,15 +3,19 @@ package com.amoled.gallery.phase2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.PointF
 import android.graphics.Rect
 import android.media.FaceDetector
 import android.net.Uri
 import android.os.Build
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.face.FaceLandmark
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -27,14 +31,18 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
 /**
- * Pure-Kotlin perceptual descriptor & cosine-similarity helpers for lightweight
- * on-device face clustering without bundled multi-MB embedding models.
+ * Pure-Kotlin pose-tolerant face embedding similarity & agglomerative cluster consolidation.
+ * Calibrated to avoid splitting the same person into 4-5 separate clusters across pose/lighting changes.
  */
 object FaceClusteringMath {
-    const val SIMILARITY_THRESHOLD = 0.86f
+    const val SIMILARITY_THRESHOLD = 0.72f
+    const val CONSOLIDATION_THRESHOLD = 0.74f
 
     fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
         if (a.isEmpty() || b.isEmpty() || a.size != b.size) return 0f
@@ -48,6 +56,16 @@ object FaceClusteringMath {
         }
         val denom = sqrt(normA) * sqrt(normB)
         return if (denom <= 1e-6f) 0f else (dot / denom).coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Evaluates cosine similarity with horizontal mirror invariance for the grid part
+     * so head turns (left/right profile tilt) still match the same person accurately.
+     */
+    fun similarityWithMirror(a: FloatArray, b: FloatArray, mirroredB: FloatArray? = null): Float {
+        val direct = cosineSimilarity(a, b)
+        val flipped = if (mirroredB != null) cosineSimilarity(a, mirroredB) else -1f
+        return maxOf(direct, flipped)
     }
 
     fun averageVectors(a: FloatArray, aWeight: Int, b: FloatArray): FloatArray {
@@ -67,12 +85,67 @@ object FaceClusteringMath {
         if (norm <= 1e-6f) return vec
         return FloatArray(vec.size) { vec[it] / norm }
     }
+
+    /**
+     * Post-scan agglomerative consolidation: repeatedly merges the closest cluster pair
+     * whose centroid cosine similarity exceeds [threshold]. Fixes order-dependent splitting.
+     */
+    fun consolidateClusters(
+        input: List<FaceCluster>,
+        threshold: Float = CONSOLIDATION_THRESHOLD,
+    ): List<FaceCluster> {
+        val clusters = input.toMutableList()
+        var mergedAny = true
+        while (mergedAny && clusters.size >= 2) {
+            mergedAny = false
+            var bestI = -1
+            var bestJ = -1
+            var bestScore = threshold
+            for (i in 0 until clusters.size - 1) {
+                for (j in i + 1 until clusters.size) {
+                    val c1 = clusters[i]
+                    val c2 = clusters[j]
+                    if (c1.isHidden != c2.isHidden) continue
+                    val score = cosineSimilarity(c1.sampleVector, c2.sampleVector)
+                    if (score >= bestScore) {
+                        bestScore = score
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            if (bestI >= 0 && bestJ >= 0) {
+                val a = clusters[bestI]
+                val b = clusters[bestJ]
+                val keepFirst = a.itemUris.size >= b.itemUris.size
+                val target = if (keepFirst) a else b
+                val source = if (keepFirst) b else a
+                val merged = target.copy(
+                    itemUris = (target.itemUris + source.itemUris).distinct(),
+                    sampleVector = averageVectors(target.sampleVector, target.itemUris.size, source.sampleVector),
+                )
+                clusters[bestI] = merged
+                clusters.removeAt(bestJ)
+                mergedAny = true
+            }
+        }
+        return clusters.sortedByDescending { it.itemUris.size }
+    }
 }
 
+private data class DetectedFaceSample(
+    val rect: Rect,
+    val rotationDeg: Float,
+    val geomRatios: FloatArray,
+    val yawPenalty: Float,
+)
+
 /**
- * Upgraded on-device FaceGroupingEngine backed by thin Play Services ML Kit Face Detection
- * with automatic offline android.media.FaceDetector fallback, improved 8x8 RGB + luminance-gradient
- * descriptors, rename/merge/hide persistence, and incremental cancellable scanning.
+ * Upgraded People & Faces engine:
+ * - Eye-aligned de-rotated tight inner-face crop (strips background/hair noise)
+ * - Multi-cue pose/lighting-invariant embedding (geometry + histogram-equalized LBP + YCbCr chroma)
+ * - Mirror-aware cosine similarity + calibrated 0.72 threshold + post-scan agglomerative merge pass
+ * - Rename, Merge, Move ("Not This Person"), Hide, and full Re-index controls
  */
 class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine {
 
@@ -89,10 +162,10 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
 
     private val mlKitDetector by lazy {
         val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setMinFaceSize(0.11f)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setMinFaceSize(0.10f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -104,65 +177,78 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
     override fun observeClusters(): Flow<List<FaceCluster>> = _clusters.asStateFlow()
     override fun observeScanProgress(): Flow<FaceScanProgress> = _progress.asStateFlow()
 
+    override suspend fun reIndexLibrary(mediaUris: List<Uri>): Phase2Result<List<FaceCluster>> {
+        clearClusters()
+        return scanLibrary(mediaUris)
+    }
+
     override suspend fun scanLibrary(mediaUris: List<Uri>): Phase2Result<List<FaceCluster>> =
         withContext(Dispatchers.IO) {
             if (!mutex.tryLock()) {
                 return@withContext Phase2Result.Success(_clusters.value)
             }
             try {
-                val pending = mediaUris.filter { !scannedUris.contains(it.toString()) }.take(300)
+                val pending = mediaUris.filter { !scannedUris.contains(it.toString()) }.take(350)
                 if (pending.isEmpty()) {
+                    // Still run consolidation pass in case older clusters were split
+                    val consolidated = FaceClusteringMath.consolidateClusters(_clusters.value)
+                    if (consolidated.size != _clusters.value.size) {
+                        _clusters.value = consolidated
+                        persistState(consolidated)
+                    }
                     _progress.value = FaceScanProgress(mediaUris.size, mediaUris.size, isRunning = false)
-                    return@withContext Phase2Result.Success(_clusters.value)
+                    return@withContext Phase2Result.Success(consolidated)
                 }
 
                 val workingClusters = _clusters.value.toMutableList()
                 var usedFallback = false
-                _progress.value = FaceScanProgress(0, pending.size, isRunning = true, engineLabel = "ML Kit")
+                _progress.value = FaceScanProgress(0, pending.size, isRunning = true, engineLabel = "ML Kit Aligned")
 
                 for ((index, uri) in pending.withIndex()) {
                     coroutineContext.ensureActive()
-                    val bitmap = decodeScaledBitmap(uri, maxDimension = 720)
+                    val bitmap = decodeScaledBitmap(uri, maxDimension = 768)
                     if (bitmap != null) {
-                        val (boxes, fallbackUsed) = detectFaceBoxes(bitmap)
+                        val (samples, fallbackUsed) = detectFaceSamples(bitmap)
                         if (fallbackUsed) usedFallback = true
 
-                        for (box in boxes) {
-                            val clamped = clampRect(box, bitmap.width, bitmap.height, paddingFraction = 0.24f)
-                            if (clamped.width() < 28 || clamped.height() < 28) continue
+                        for (sample in samples) {
+                            val alignedCrop = extractAlignedInnerFace(bitmap, sample) ?: continue
+                            val flippedCrop = flipHorizontal(alignedCrop)
 
-                            val crop = runCatching {
-                                Bitmap.createBitmap(
-                                    bitmap,
-                                    clamped.left,
-                                    clamped.top,
-                                    clamped.width(),
-                                    clamped.height(),
-                                )
-                            }.getOrNull() ?: continue
+                            val descriptor = computeFaceEmbedding(alignedCrop, sample.geomRatios)
+                            val flippedDescriptor = computeFaceEmbedding(flippedCrop, sample.geomRatios)
 
-                            val descriptor = computeFaceDescriptor(crop)
                             val bestIdx = workingClusters.indices.maxByOrNull { idx ->
-                                FaceClusteringMath.cosineSimilarity(workingClusters[idx].sampleVector, descriptor)
+                                val c = workingClusters[idx]
+                                FaceClusteringMath.similarityWithMirror(c.sampleVector, descriptor, flippedDescriptor)
                             }
                             val bestScore = bestIdx?.let {
-                                FaceClusteringMath.cosineSimilarity(workingClusters[it].sampleVector, descriptor)
+                                val c = workingClusters[it]
+                                FaceClusteringMath.similarityWithMirror(c.sampleVector, descriptor, flippedDescriptor)
                             } ?: 0f
 
-                            if (bestIdx != null && bestScore >= FaceClusteringMath.SIMILARITY_THRESHOLD) {
+                            // Slightly relax threshold for steep profile turns (yaw > 22 deg)
+                            val effectiveThreshold = (FaceClusteringMath.SIMILARITY_THRESHOLD - sample.yawPenalty)
+                                .coerceAtLeast(0.64f)
+
+                            if (bestIdx != null && bestScore >= effectiveThreshold) {
                                 val existing = workingClusters[bestIdx]
                                 val updatedUris = if (existing.itemUris.contains(uri)) existing.itemUris else existing.itemUris + uri
+                                val chosenVec = if (
+                                    FaceClusteringMath.cosineSimilarity(existing.sampleVector, flippedDescriptor) >
+                                    FaceClusteringMath.cosineSimilarity(existing.sampleVector, descriptor)
+                                ) flippedDescriptor else descriptor
                                 workingClusters[bestIdx] = existing.copy(
                                     itemUris = updatedUris,
                                     sampleVector = FaceClusteringMath.averageVectors(
                                         existing.sampleVector,
                                         existing.itemUris.size,
-                                        descriptor,
+                                        chosenVec,
                                     ),
                                 )
                             } else {
                                 val clusterId = "p_${UUID.randomUUID().toString().take(8)}"
-                                val cropPath = saveCrop(clusterId, crop)
+                                val cropPath = saveCrop(clusterId, alignedCrop)
                                 val nextIndex = workingClusters.size + 1
                                 workingClusters.add(
                                     FaceCluster(
@@ -176,7 +262,8 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                                     )
                                 )
                             }
-                            crop.recycle()
+                            alignedCrop.recycle()
+                            flippedCrop.recycle()
                         }
                         bitmap.recycle()
                     }
@@ -189,15 +276,16 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                             processedCount = index + 1,
                             totalCount = pending.size,
                             isRunning = index != pending.lastIndex,
-                            engineLabel = if (usedFallback) "On-device Fallback" else "ML Kit",
+                            engineLabel = if (usedFallback) "On-device Fallback" else "ML Kit Aligned",
                         )
                     }
                 }
 
-                val finalClusters = workingClusters.sortedByDescending { it.itemUris.size }
-                _clusters.value = finalClusters
-                persistState(finalClusters)
-                Phase2Result.Success(finalClusters)
+                // Final agglomerative consolidation merges any order-dependent duplicate person seeds
+                val consolidated = FaceClusteringMath.consolidateClusters(workingClusters)
+                _clusters.value = consolidated
+                persistState(consolidated)
+                Phase2Result.Success(consolidated)
             } catch (ce: CancellationException) {
                 _progress.value = _progress.value.copy(isRunning = false)
                 throw ce
@@ -235,6 +323,46 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
             }
         }
 
+    override suspend fun moveItemToCluster(
+        sourceClusterId: String,
+        targetClusterId: String?,
+        uri: Uri,
+    ): Phase2Result<Unit> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val updated = _clusters.value.mapNotNull { cluster ->
+                when (cluster.id) {
+                    sourceClusterId -> {
+                        val remaining = cluster.itemUris.filterNot { it == uri }
+                        if (remaining.isEmpty()) null else cluster.copy(itemUris = remaining, coverUri = remaining.first())
+                    }
+                    targetClusterId -> {
+                        val next = if (cluster.itemUris.contains(uri)) cluster.itemUris else cluster.itemUris + uri
+                        cluster.copy(itemUris = next)
+                    }
+                    else -> cluster
+                }
+            }.toMutableList()
+
+            if (targetClusterId == null) {
+                // "Not This Person" creates a fresh standalone person group
+                val newId = "p_${UUID.randomUUID().toString().take(8)}"
+                updated.add(
+                    FaceCluster(
+                        id = newId,
+                        label = "Person ${updated.size + 1}",
+                        coverUri = uri,
+                        itemUris = listOf(uri),
+                    )
+                )
+            }
+
+            val sorted = updated.sortedByDescending { it.itemUris.size }
+            _clusters.value = sorted
+            persistState(sorted)
+            Phase2Result.Success(Unit)
+        }
+    }
+
     override suspend fun mergeClusters(sourceId: String, targetId: String): Phase2Result<FaceCluster> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
@@ -271,17 +399,67 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
         }
     }
 
-    private suspend fun detectFaceBoxes(bitmap: Bitmap): Pair<List<Rect>, Boolean> {
+    private suspend fun detectFaceSamples(bitmap: Bitmap): Pair<List<DetectedFaceSample>, Boolean> {
         return try {
             val image = InputImage.fromBitmap(bitmap, 0)
             val faces = mlKitDetector.process(image).await()
-            faces.map { it.boundingBox } to false
+            val samples = faces.map { face -> sampleFromMlKitFace(face) }
+            samples to false
         } catch (_: Exception) {
-            detectFacesFallback(bitmap) to true
+            detectFallbackSamples(bitmap) to true
         }
     }
 
-    private fun detectFacesFallback(source: Bitmap): List<Rect> {
+    private fun sampleFromMlKitFace(face: Face): DetectedFaceSample {
+        val box = face.boundingBox
+        val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+        val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+        val nose = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
+        val mouthLeft = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position
+        val mouthRight = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
+
+        // Eye roll angle for horizontal alignment
+        val rollDeg = if (leftEye != null && rightEye != null) {
+            Math.toDegrees(atan2((rightEye.y - leftEye.y).toDouble(), (rightEye.x - leftEye.x).toDouble())).toFloat()
+        } else {
+            face.headEulerAngleZ
+        }
+
+        val h = box.height().coerceAtLeast(1).toFloat()
+        val w = box.width().coerceAtLeast(1).toFloat()
+        val eyeDist = if (leftEye != null && rightEye != null) {
+            hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y)
+        } else w * 0.42f
+        val mouthW = if (mouthLeft != null && mouthRight != null) {
+            hypot(mouthRight.x - mouthLeft.x, mouthRight.y - mouthLeft.y)
+        } else w * 0.38f
+        val noseDrop = if (nose != null && leftEye != null && rightEye != null) {
+            val eyeMidY = (leftEye.y + rightEye.y) * 0.5f
+            abs(nose.y - eyeMidY)
+        } else h * 0.28f
+        val mouthDrop = if (mouthLeft != null && mouthRight != null && nose != null) {
+            val mouthMidY = (mouthLeft.y + mouthRight.y) * 0.5f
+            abs(mouthMidY - nose.y)
+        } else h * 0.16f
+
+        val yawPenalty = if (abs(face.headEulerAngleY) > 22f) 0.06f else 0f
+        val ratios = floatArrayOf(
+            eyeDist / w,
+            eyeDist / h,
+            mouthW / eyeDist.coerceAtLeast(1f),
+            noseDrop / h,
+            mouthDrop / h,
+            (w / h).coerceIn(0.5f, 1.4f),
+        )
+        return DetectedFaceSample(
+            rect = box,
+            rotationDeg = rollDeg.coerceIn(-35f, 35f),
+            geomRatios = ratios,
+            yawPenalty = yawPenalty,
+        )
+    }
+
+    private fun detectFallbackSamples(source: Bitmap): List<DetectedFaceSample> {
         return try {
             val evenWidth = if (source.width % 2 == 0) source.width else source.width - 1
             if (evenWidth < 32 || source.height < 32) return emptyList()
@@ -292,90 +470,145 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
             val detector = FaceDetector(cropped.width, cropped.height, 4)
             val found = arrayOfNulls<FaceDetector.Face>(4)
             val count = detector.findFaces(cropped, found)
-            val rects = ArrayList<Rect>(count)
+            val list = ArrayList<DetectedFaceSample>(count)
             val mid = PointF()
             for (i in 0 until count) {
                 val f = found[i] ?: continue
                 if (f.confidence() < 0.45f) continue
                 f.getMidPoint(mid)
-                val eyeDist = f.eyesDistance()
-                val halfW = eyeDist * 1.15f
-                val halfH = eyeDist * 1.45f
-                rects.add(
-                    Rect(
-                        (mid.x - halfW).toInt(),
-                        (mid.y - halfH * 0.85f).toInt(),
-                        (mid.x + halfW).toInt(),
-                        (mid.y + halfH * 1.15f).toInt(),
+                val ed = f.eyesDistance()
+                val rect = Rect(
+                    (mid.x - ed * 1.1f).toInt(),
+                    (mid.y - ed * 0.95f).toInt(),
+                    (mid.x + ed * 1.1f).toInt(),
+                    (mid.y + ed * 1.35f).toInt(),
+                )
+                list.add(
+                    DetectedFaceSample(
+                        rect = rect,
+                        rotationDeg = 0f,
+                        geomRatios = floatArrayOf(0.45f, 0.43f, 0.85f, 0.28f, 0.16f, 0.95f),
+                        yawPenalty = 0.03f,
                     )
                 )
             }
             cropped.recycle()
-            rects
+            list
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    /**
-     * Upgraded lighting-robust 8x8 perceptual face descriptor combining:
-     * - Center-weighted mean-centered RGB
-     * - Horizontal/vertical luminance gradients (captures brow/eye/jaw structure)
-     */
-    private fun computeFaceDescriptor(crop: Bitmap): FloatArray {
-        val grid = 8
-        val thumb = Bitmap.createScaledBitmap(crop, grid, grid, true)
-        val lum = FloatArray(grid * grid)
-        val rgb = FloatArray(grid * grid * 3)
-        var meanR = 0f
-        var meanG = 0f
-        var meanB = 0f
-        for (y in 0 until grid) {
-            for (x in 0 until grid) {
-                val px = thumb.getPixel(x, y)
-                val r = ((px shr 16) and 0xFF) / 255f
-                val g = ((px shr 8) and 0xFF) / 255f
-                val b = (px and 0xFF) / 255f
-                val pIdx = y * grid + x
-                lum[pIdx] = 0.299f * r + 0.587f * g + 0.114f * b
-                rgb[pIdx * 3] = r
-                rgb[pIdx * 3 + 1] = g
-                rgb[pIdx * 3 + 2] = b
-                meanR += r
-                meanG += g
-                meanB += b
-            }
-        }
-        thumb.recycle()
-        val count = (grid * grid).toFloat()
-        meanR /= count
-        meanG /= count
-        meanB /= count
+    private fun extractAlignedInnerFace(source: Bitmap, sample: DetectedFaceSample): Bitmap? {
+        val box = sample.rect
+        // Slightly expand crop for avatar display, then tighten inside descriptor extraction
+        val padX = (box.width() * 0.14f).toInt()
+        val padY = (box.height() * 0.14f).toInt()
+        val l = (box.left - padX).coerceIn(0, source.width - 1)
+        val t = (box.top - padY).coerceIn(0, source.height - 1)
+        val r = (box.right + padX).coerceIn(1, source.width)
+        val b = (box.bottom + padY).coerceIn(1, source.height)
+        if (r - l < 28 || b - t < 28) return null
 
-        val gradCount = (grid - 1) * (grid - 1) * 2
-        val out = FloatArray(grid * grid * 3 + gradCount)
-        var outIdx = 0
-        for (y in 0 until grid) {
-            for (x in 0 until grid) {
-                val distCenter = sqrt(
-                    ((x - (grid - 1) / 2f) * (x - (grid - 1) / 2f) +
-                        (y - (grid - 1) / 2f) * (y - (grid - 1) / 2f))
-                )
-                val weight = (1.35f - distCenter * 0.15f).coerceIn(0.4f, 1.35f)
-                val pIdx = (y * grid + x) * 3
-                out[outIdx++] = (rgb[pIdx] - meanR) * weight
-                out[outIdx++] = (rgb[pIdx + 1] - meanG) * weight
-                out[outIdx++] = (rgb[pIdx + 2] - meanB) * weight
+        val rawCrop = runCatching { Bitmap.createBitmap(source, l, t, r - l, b - t) }.getOrNull() ?: return null
+        if (abs(sample.rotationDeg) < 2.5f) return rawCrop
+
+        val matrix = Matrix().apply { postRotate(-sample.rotationDeg) }
+        val rotated = runCatching {
+            Bitmap.createBitmap(rawCrop, 0, 0, rawCrop.width, rawCrop.height, matrix, true)
+        }.getOrNull() ?: return rawCrop
+        if (rotated !== rawCrop) rawCrop.recycle()
+        return rotated
+    }
+
+    private fun flipHorizontal(src: Bitmap): Bitmap {
+        val m = Matrix().apply { postScale(-1f, 1f, src.width / 2f, src.height / 2f) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    /**
+     * Illumination & background robust embedding:
+     * 1. Tight center 74% crop removes hair/background/collar drift.
+     * 2. Histogram-equalized 24x24 grayscale -> 4-quadrant LBP-style texture histogram (32 dims).
+     * 3. Illumination-normalized 6x6 YCbCr Cb/Cr chroma + equalized luma (108 dims).
+     * 4. Pose-stable geometric facial landmark ratios (6 dims, weighted higher).
+     */
+    private fun computeFaceEmbedding(crop: Bitmap, geomRatios: FloatArray): FloatArray {
+        val iw = (crop.width * 0.74f).toInt().coerceAtLeast(16)
+        val ih = (crop.height * 0.74f).toInt().coerceAtLeast(16)
+        val ix = ((crop.width - iw) / 2).coerceAtLeast(0)
+        val iy = ((crop.height - ih) / 2).coerceAtLeast(0)
+        val inner = Bitmap.createBitmap(crop, ix, iy, iw, ih)
+
+        // Part A: 24x24 equalized grayscale -> 4-quadrant compact texture histogram
+        val texThumb = Bitmap.createScaledBitmap(inner, 24, 24, true)
+        val lum24 = IntArray(24 * 24)
+        val hist = IntArray(256)
+        for (y in 0 until 24) {
+            for (x in 0 until 24) {
+                val px = texThumb.getPixel(x, y)
+                val l = (0.299f * Color.red(px) + 0.587f * Color.green(px) + 0.114f * Color.blue(px)).toInt().coerceIn(0, 255)
+                lum24[y * 24 + x] = l
+                hist[l]++
             }
         }
-        // Structural gradient features (eyes, nose bridge, cheekbones)
-        for (y in 0 until grid - 1) {
-            for (x in 0 until grid - 1) {
-                val idx = y * grid + x
-                out[outIdx++] = (lum[idx + 1] - lum[idx]) * 1.4f
-                out[outIdx++] = (lum[idx + grid] - lum[idx]) * 1.4f
+        texThumb.recycle()
+        val cdf = IntArray(256)
+        var acc = 0
+        for (i in 0 until 256) { acc += hist[i]; cdf[i] = acc }
+        val eqLum24 = IntArray(lum24.size) { ((cdf[lum24[it]] * 255f) / (24 * 24)).toInt().coerceIn(0, 255) }
+
+        val lbpVec = FloatArray(32) // 4 quadrants x 8 gradient-orientation bins
+        for (y in 1 until 23) {
+            for (x in 1 until 23) {
+                val idx = y * 24 + x
+                val gx = (eqLum24[idx + 1] - eqLum24[idx - 1]).toFloat()
+                val gy = (eqLum24[idx + 24] - eqLum24[idx - 24]).toFloat()
+                val mag = sqrt(gx * gx + gy * gy)
+                val angle = (atan2(gy.toDouble(), gx.toDouble()) + Math.PI) / (2.0 * Math.PI)
+                val bin = (angle * 8.0).toInt().coerceIn(0, 7)
+                val quad = (if (y >= 12) 2 else 0) + (if (x >= 12) 1 else 0)
+                lbpVec[quad * 8 + bin] += mag
             }
         }
+        val normLbp = FaceClusteringMath.normalize(lbpVec)
+
+        // Part B: Tight 6x6 normalized Y + Cb/Cr chroma (robust to brightness shift)
+        val colThumb = Bitmap.createScaledBitmap(inner, 6, 6, true)
+        if (inner !== crop) inner.recycle()
+        val appVec = FloatArray(6 * 6 * 3)
+        var sumY = 0f; var sumCb = 0f; var sumCr = 0f
+        val yArr = FloatArray(36); val cbArr = FloatArray(36); val crArr = FloatArray(36)
+        for (y in 0 until 6) {
+            for (x in 0 until 6) {
+                val px = colThumb.getPixel(x, y)
+                val r = Color.red(px) / 255f
+                val g = Color.green(px) / 255f
+                val b = Color.blue(px) / 255f
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = (b - lum) * 0.564f
+                val cr = (r - lum) * 0.713f
+                val k = y * 6 + x
+                yArr[k] = lum; cbArr[k] = cb; crArr[k] = cr
+                sumY += lum; sumCb += cb; sumCr += cr
+            }
+        }
+        colThumb.recycle()
+        val mY = sumY / 36f; val mCb = sumCb / 36f; val mCr = sumCr / 36f
+        for (k in 0 until 36) {
+            appVec[k * 3] = (yArr[k] - mY) * 0.9f
+            appVec[k * 3 + 1] = (cbArr[k] - mCb) * 1.15f
+            appVec[k * 3 + 2] = (crArr[k] - mCr) * 1.15f
+        }
+        val normApp = FaceClusteringMath.normalize(appVec)
+        val normGeom = FaceClusteringMath.normalize(geomRatios)
+
+        // Weighted fusion: texture 0.45 + normalized appearance 0.35 + facial geometry 0.20
+        val out = FloatArray(normLbp.size + normApp.size + normGeom.size)
+        var pos = 0
+        for (v in normLbp) out[pos++] = v * 0.67f
+        for (v in normApp) out[pos++] = v * 0.59f
+        for (v in normGeom) out[pos++] = v * 0.45f
         return FaceClusteringMath.normalize(out)
     }
 
@@ -391,17 +624,6 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun clampRect(rect: Rect, width: Int, height: Int, paddingFraction: Float): Rect {
-        val padX = (rect.width() * paddingFraction).toInt()
-        val padY = (rect.height() * paddingFraction).toInt()
-        return Rect(
-            (rect.left - padX).coerceIn(0, width - 1),
-            (rect.top - padY).coerceIn(0, height - 1),
-            (rect.right + padX).coerceIn(1, width),
-            (rect.bottom + padY).coerceIn(1, height),
-        )
     }
 
     private fun decodeScaledBitmap(uri: Uri, maxDimension: Int): Bitmap? {
@@ -421,16 +643,12 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 }
             } else {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, opts)
-                }
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
                 val maxSide = maxOf(opts.outWidth, opts.outHeight)
                 var sample = 1
                 while (maxSide / sample > maxDimension) sample *= 2
                 val loadOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, loadOpts)
-                }
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, loadOpts) }
             } ?: return null
             if (raw.config != Bitmap.Config.ARGB_8888) {
                 raw.copy(Bitmap.Config.ARGB_8888, false).also { raw.recycle() }
@@ -459,7 +677,7 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
             indexFile.writeText(lines.joinToString("\n"))
             scannedFile.writeText(scannedUris.joinToString("\n"))
         } catch (_: Exception) {
-            // Non-fatal persistence failure
+            // Non-fatal
         }
     }
 
@@ -488,7 +706,7 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
             }
             _clusters.value = loaded.sortedByDescending { it.itemUris.size }
         } catch (_: Exception) {
-            // Ignore corrupt cache safely
+            // Ignore corrupt cache
         }
     }
 }

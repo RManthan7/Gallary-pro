@@ -11,6 +11,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -197,7 +203,15 @@ private fun GalleryRoot(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            when (val dest = state.destination) {
+            AnimatedContent(
+                targetState = state.destination,
+                transitionSpec = {
+                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.98f, animationSpec = tween(180))) togetherWith
+                        fadeOut(tween(130))
+                },
+                label = "gallary_dest_transition",
+            ) { dest ->
+            when (dest) {
                 is GalleryDestination.Viewer -> {
                     val viewerItems = remember(dest.itemUris, state.allMedia) {
                         vm.itemsForViewer(dest)
@@ -217,6 +231,9 @@ private fun GalleryRoot(
                     EditorScreen(
                         item = dest.item,
                         convertHeifToJpeg = state.settings.convertHeifToJpeg,
+                        ocrText = vm.ocrTextFor(dest.item.uriString),
+                        sketchCloudEndpoint = state.settings.sketchCloudEndpoint,
+                        sketchCloudApiKey = state.settings.sketchCloudApiKey,
                         onRequestBack = ::handleBackAction,
                         onUnsavedChangesChanged = { editorHasUnsavedChanges = it },
                         onSaved = { uri ->
@@ -262,10 +279,12 @@ private fun GalleryRoot(
                         onConvertHeifChange = vm::setConvertHeif,
                         onAutoGroupFacesP2Change = vm::setAutoGroupFacesP2,
                         onScanFacesNow = vm::scanFacesNow,
+                        onReIndexFacesNow = vm::reIndexFacesNow,
                         onClearFaceIndex = vm::clearFaceClusters,
                         onScanOcrNow = vm::scanOcrNow,
                         onClearOcrIndex = vm::clearOcrIndex,
                         onOpenCleaner = vm::openCleaner,
+                        onSaveSketchCloudConfig = vm::saveSketchCloudConfig,
                         onGridColumnsChange = vm::setGridColumns,
                         onDefaultStartupTabChange = vm::setDefaultStartupTab,
                         onCacheLimitChange = vm::setCacheLimitGb,
@@ -283,15 +302,18 @@ private fun GalleryRoot(
                         gridColumns = state.settings.gridColumns,
                         selectedUris = state.selectedUris,
                         selectMode = state.selectMode,
+                        allPeopleClusters = state.faceClusters,
                         onBack = ::handleBackAction,
                         onTapItem = { item -> vm.onTileTapped(item, detailItems) },
                         onLongPressItem = vm::onTileLongPressed,
+                        onMoveItemFromPerson = vm::moveItemBetweenPeople,
                         onRestoreAll = { vm.restoreFromTrash(detailItems.map { it.uriString }) },
                         onEmptyTrash = vm::emptyTrash,
                     )
                 }
 
                 is GalleryDestination.Shell -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize()) {
                         GalleryShellHeader(
                             title = when (state.activeTab) {
@@ -338,11 +360,13 @@ private fun GalleryRoot(
                                 state = state,
                                 onOpenSmartCollection = vm::openSmartCollection,
                                 onOpenSmartTag = vm::openSmartTag,
+                                onOpenEventHighlight = vm::openEventHighlight,
                                 onOpenCustomCollection = vm::openCustomCollection,
                                 onOpenFaceCluster = vm::openFaceCluster,
                                 onOpenCleaner = vm::openCleaner,
                                 onScanOcr = vm::scanOcrNow,
                                 onScanFaces = vm::scanFacesNow,
+                                onReIndexFaces = vm::reIndexFacesNow,
                                 onRenameFaceCluster = vm::renameFaceCluster,
                                 onMergeFaceClusters = vm::mergeFaceClusters,
                                 onSetFaceClusterHidden = vm::setFaceClusterHidden,
@@ -376,7 +400,9 @@ private fun GalleryRoot(
                             modifier = Modifier.align(Alignment.BottomCenter),
                         )
                     }
+                    }
                 }
+            }
             }
         }
     }

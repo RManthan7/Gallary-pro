@@ -21,6 +21,7 @@ data class DuplicateGroup(
     val id: String,
     val items: List<MediaItem>,
     val bestItemUri: String,
+    val lowResUris: Set<String> = emptySet(),
 )
 
 data class BlurryCandidate(
@@ -163,11 +164,20 @@ class MediaQualityScanner(private val context: Context) {
                         val best = group.maxByOrNull {
                             it.sharpness * 1.2f + (it.item.sizeBytes / 1_000_000f)
                         } ?: group.first()
+                        val bestPixels = maxOf(1L, best.item.width.toLong() * best.item.height.toLong())
+                        val lowRes = group.mapNotNull { candidate ->
+                            if (candidate.item.uriString == best.item.uriString) null
+                            else {
+                                val px = candidate.item.width.toLong() * candidate.item.height.toLong()
+                                if (px in 1L..(bestPixels * 3L / 4L)) candidate.item.uriString else null
+                            }
+                        }.toSet()
                         duplicateGroups.add(
                             DuplicateGroup(
                                 id = "dup_${seed.item.id}",
                                 items = group.map { it.item },
                                 bestItemUri = best.item.uriString,
+                                lowResUris = lowRes,
                             )
                         )
                     }

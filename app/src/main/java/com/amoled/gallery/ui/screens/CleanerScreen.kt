@@ -289,10 +289,15 @@ fun CleanerScreen(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(group.items, key = { it.uriString }) { item ->
                                         val isBest = item.uriString == group.bestItemUri
+                                        val isLowRes = group.lowResUris.contains(item.uriString)
                                         val isSelected = selectedUris.contains(item.uriString)
                                         CleanerThumbTile(
                                             item = item,
-                                            badge = if (isBest) "BEST" else null,
+                                            badge = when {
+                                                isBest -> "BEST"
+                                                isLowRes -> "LOW-RES"
+                                                else -> null
+                                            },
                                             badgeIsPrimary = isBest,
                                             isSelected = isSelected,
                                             onToggle = { toggleUri(item.uriString) },

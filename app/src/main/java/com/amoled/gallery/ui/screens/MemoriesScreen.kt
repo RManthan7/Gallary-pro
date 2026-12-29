@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.CustomCollection
+import com.amoled.gallery.data.EventHighlight
 import com.amoled.gallery.data.SmartCollectionType
 import com.amoled.gallery.data.SmartCollectionsEngine
 import com.amoled.gallery.data.SmartTag
@@ -71,11 +72,13 @@ fun MemoriesScreen(
     state: GalleryUiState,
     onOpenSmartCollection: (SmartCollectionType) -> Unit,
     onOpenSmartTag: (SmartTag) -> Unit,
+    onOpenEventHighlight: (EventHighlight) -> Unit,
     onOpenCustomCollection: (CustomCollection) -> Unit,
     onOpenFaceCluster: (FaceCluster) -> Unit,
     onOpenCleaner: () -> Unit,
     onScanOcr: () -> Unit,
     onScanFaces: () -> Unit,
+    onReIndexFaces: () -> Unit,
     onRenameFaceCluster: (clusterId: String, newName: String) -> Unit,
     onMergeFaceClusters: (sourceId: String, targetId: String) -> Unit,
     onSetFaceClusterHidden: (clusterId: String, hidden: Boolean) -> Unit,
@@ -132,6 +135,16 @@ fun MemoriesScreen(
                                     .padding(horizontal = 8.dp, vertical = 3.dp),
                             )
                         }
+                        Text(
+                            text = "Re-index",
+                            style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                            color = AmoledPalette.Primary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(AmoledPalette.PrimaryContainer)
+                                .clickable(enabled = !progress.isRunning, onClick = onReIndexFaces)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
                         Text(
                             text = "${state.faceClusters.size}",
                             style = MonoSmTextStyle,
@@ -380,6 +393,64 @@ fun MemoriesScreen(
                                 style = MonoSmTextStyle,
                                 color = AmoledPalette.Primary,
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Auto-grouped Trip & Event Highlights
+        if (state.eventHighlights.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Highlights & Trips",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AmoledPalette.OnSurface,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(state.eventHighlights, key = { it.id }) { highlight ->
+                            Box(
+                                modifier = Modifier
+                                    .width(170.dp)
+                                    .clip(RoundedCornerShape(AmoledRadius.Md))
+                                    .background(AmoledPalette.SurfaceContainer)
+                                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.25f), RoundedCornerShape(AmoledRadius.Md))
+                                    .clickable { onOpenEventHighlight(highlight) },
+                            ) {
+                                Column {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .size(width = 170.dp, height = 88.dp)
+                                            .background(AmoledPalette.SurfaceContainerHigh),
+                                    ) {
+                                        if (highlight.coverUriString != null) {
+                                            AsyncImage(
+                                                model = android.net.Uri.parse(highlight.coverUriString),
+                                                contentDescription = highlight.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            text = highlight.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = AmoledPalette.OnSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = highlight.subtitle,
+                                            style = MonoSmTextStyle,
+                                            color = AmoledPalette.OnSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -16,6 +16,8 @@
 
     <!-- Optional biometric lock for gallery-only hidden albums -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Optional BYOK Sketch-to-Image cloud fallback (unused when endpoint/key are blank) -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".GalleryApp"

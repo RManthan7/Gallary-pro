@@ -44,19 +44,19 @@ data class FaceScanProgress(
     val processedCount: Int,
     val totalCount: Int,
     val isRunning: Boolean,
-    val engineLabel: String = "ML Kit + Fallback",
+    val engineLabel: String = "ML Kit + Alignment",
 )
 
-/**
- * Phase 2 interface for on-device face detection, embeddings, and clustering.
- */
 interface FaceGroupingEngine {
     val isAvailable: Boolean
     fun observeClusters(): Flow<List<FaceCluster>>
     fun observeScanProgress(): Flow<FaceScanProgress>
     suspend fun scanLibrary(mediaUris: List<Uri>): Phase2Result<List<FaceCluster>>
+    suspend fun reIndexLibrary(mediaUris: List<Uri>): Phase2Result<List<FaceCluster>> = scanLibrary(mediaUris)
     suspend fun renameCluster(clusterId: String, newName: String): Phase2Result<Unit>
     suspend fun mergeClusters(sourceId: String, targetId: String): Phase2Result<FaceCluster>
+    suspend fun moveItemToCluster(sourceClusterId: String, targetClusterId: String?, uri: Uri): Phase2Result<Unit> =
+        Phase2Result.Success(Unit)
     suspend fun setClusterHidden(clusterId: String, hidden: Boolean): Phase2Result<Unit> = Phase2Result.Success(Unit)
     suspend fun clearClusters(): Phase2Result<Unit> = Phase2Result.Success(Unit)
 }

@@ -8,6 +8,8 @@ import com.amoled.gallery.GalleryApp
 import com.amoled.gallery.data.AlbumFolder
 import com.amoled.gallery.data.AlbumGroupingPolicy
 import com.amoled.gallery.data.CustomCollection
+import com.amoled.gallery.data.EventHighlight
+import com.amoled.gallery.data.EventHighlightsEngine
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.MediaDateGroup
 import com.amoled.gallery.data.MediaFilter
@@ -39,6 +41,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 sealed interface GalleryDestination {
     data object Shell : GalleryDestination
@@ -58,6 +62,7 @@ sealed interface GalleryDestination {
         val customCollection: CustomCollection? = null,
         val bucketId: String? = null,
         val faceClusterId: String? = null,
+        val explicitItemUris: List<String>? = null,
     ) : GalleryDestination
 }
 
@@ -91,6 +96,7 @@ data class GalleryUiState(
     val hiddenAlbums: List<AlbumFolder> = emptyList(),
     val smartCollections: List<SmartCollectionSummary> = emptyList(),
     val smartTags: List<SmartTagSummary> = emptyList(),
+    val eventHighlights: List<EventHighlight> = emptyList(),
     val onThisDayCount: Int = 0,
 
     // On-device AI state
@@ -112,6 +118,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val faceEngine = Phase2Registry.faceGroupingEngine
     private val ocrEngine = Phase2Registry.ocrSearchEngine
     private val qualityScanner = Phase2Registry.mediaQualityScanner
+
+    // Single-flight mutex so heavy AI scans (Face / OCR / Cleaner) never thrash RAM/CPU simultaneously
+    private val aiScanMutex = Mutex()
 
     private val _allMedia = MutableStateFlow<List<MediaItem>>(emptyList())
     private val _isLoading = MutableStateFlow(false)
@@ -254,11 +263,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             explicitOutsideOthersIds = currentSettings.explicitOutsideOthersAlbumIds,
         )
 
-        val visibleFaceClusters = if (ai.showHiddenPeople) {
-            ai.clusters
-        } else {
-            ai.clusters.filterNot { it.isHidden }
-        }
+        val visibleFaceClusters = if (ai.showHiddenPeople) ai.clusters else ai.clusters.filterNot { it.isHidden }
         val hiddenFaceCount = ai.clusters.count { it.isHidden }
 
         GalleryUiState(
@@ -284,6 +289,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             hiddenAlbums = hiddenAlbums,
             smartCollections = SmartCollectionsEngine.summarizeAll(allMedia, currentSettings),
             smartTags = SmartCollectionsEngine.summarizeSmartTags(allMedia, currentSettings, ai.ocrMap),
+            eventHighlights = EventHighlightsEngine.buildHighlights(allMedia, currentSettings),
             onThisDayCount = SmartCollectionsEngine.onThisDayItems(allMedia, currentSettings).size,
             faceClusters = visibleFaceClusters,
             hiddenFaceCount = hiddenFaceCount,
@@ -306,7 +312,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (!loaded.autoGroupFacesAndHdP2) {
                     cancelFaceScan()
                 }
-                // Enforce disk cache limit automatically
                 val maxBytes = (loaded.cacheLimitGb * 1024f * 1024f * 1024f).toLong()
                 val remaining = CacheManager.enforceLimit(app, maxBytes)
                 _cacheSizeLabel.value = CacheManager.formatBytes(remaining)
@@ -328,10 +333,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             _isLoading.value = false
             if (settings.value.autoGroupFacesAndHdP2) {
-                triggerFaceScan(fullList, silent = true)
+                triggerFaceScan(fullList, silent = true, forceReIndex = false)
             }
         }
     }
+
+    fun ocrTextFor(uriString: String): String = ocrIndex.value[uriString].orEmpty()
 
     private fun pushDestination(target: GalleryDestination) {
         val current = _destination.value
@@ -357,11 +364,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openViewer(item: MediaItem, contextItems: List<MediaItem>) {
-        val uris = if (contextItems.isNotEmpty()) {
-            contextItems.map { it.uriString }
-        } else {
-            listOf(item.uriString)
-        }
+        val uris = if (contextItems.isNotEmpty()) contextItems.map { it.uriString } else listOf(item.uriString)
         pushDestination(
             GalleryDestination.Viewer(
                 initialItemUri = item.uriString,
@@ -411,6 +414,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun openEventHighlight(highlight: EventHighlight) {
+        pushDestination(
+            GalleryDestination.CollectionDetail(
+                title = highlight.title,
+                subtitle = highlight.subtitle,
+                explicitItemUris = highlight.itemUris,
+            )
+        )
+    }
+
     fun openCustomCollection(collection: CustomCollection) {
         pushDestination(
             GalleryDestination.CollectionDetail(
@@ -433,62 +446,33 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun navigateBack() {
         clearSelection()
-        _destination.value = if (backStack.isNotEmpty()) {
-            backStack.removeLast()
-        } else {
-            GalleryDestination.Shell
-        }
+        _destination.value = if (backStack.isNotEmpty()) backStack.removeLast() else GalleryDestination.Shell
     }
 
     fun handleSystemBack(hasEditorUnsavedChanges: Boolean): BackOutcome {
         return when (_destination.value) {
             is GalleryDestination.Editor -> {
-                if (hasEditorUnsavedChanges) {
-                    BackOutcome.ConfirmDiscardEditor
-                } else {
-                    navigateBack()
-                    BackOutcome.Handled
-                }
+                if (hasEditorUnsavedChanges) BackOutcome.ConfirmDiscardEditor
+                else { navigateBack(); BackOutcome.Handled }
             }
-
             is GalleryDestination.Viewer,
             is GalleryDestination.Settings,
             is GalleryDestination.Cleaner -> {
                 navigateBack()
                 BackOutcome.Handled
             }
-
             is GalleryDestination.CollectionDetail -> {
                 when {
-                    _searchOpen.value -> {
-                        closeSearch()
-                        BackOutcome.Handled
-                    }
-                    _selectMode.value -> {
-                        clearSelection()
-                        BackOutcome.Handled
-                    }
-                    else -> {
-                        navigateBack()
-                        BackOutcome.Handled
-                    }
+                    _searchOpen.value -> { closeSearch(); BackOutcome.Handled }
+                    _selectMode.value -> { clearSelection(); BackOutcome.Handled }
+                    else -> { navigateBack(); BackOutcome.Handled }
                 }
             }
-
             GalleryDestination.Shell -> {
                 when {
-                    _searchOpen.value -> {
-                        closeSearch()
-                        BackOutcome.Handled
-                    }
-                    _selectMode.value -> {
-                        clearSelection()
-                        BackOutcome.Handled
-                    }
-                    _activeTab.value != StartupTab.PHOTOS -> {
-                        _activeTab.value = StartupTab.PHOTOS
-                        BackOutcome.Handled
-                    }
+                    _searchOpen.value -> { closeSearch(); BackOutcome.Handled }
+                    _selectMode.value -> { clearSelection(); BackOutcome.Handled }
+                    _activeTab.value != StartupTab.PHOTOS -> { _activeTab.value = StartupTab.PHOTOS; BackOutcome.Handled }
                     else -> BackOutcome.RequestExitConfirmation
                 }
             }
@@ -546,6 +530,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleOthersDrawer() { _othersExpanded.value = !_othersExpanded.value }
     fun toggleAlbumPinned(bucketId: String) { viewModelScope.launch { settingsRepo.toggleAlbumPinned(bucketId) } }
+
     fun setAlbumInOthers(bucketId: String, inOthers: Boolean) {
         viewModelScope.launch {
             settingsRepo.setAlbumInOthers(bucketId, inOthers)
@@ -590,9 +575,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val current = _destination.value
             if (current is GalleryDestination.Viewer) {
                 val remaining = current.itemUris.filterNot { it == item.uriString }
-                if (remaining.isEmpty()) {
-                    navigateBack()
-                } else {
+                if (remaining.isEmpty()) navigateBack()
+                else {
                     val oldIdx = current.itemUris.indexOf(item.uriString).coerceAtLeast(0)
                     val nextUri = remaining[oldIdx.coerceAtMost(remaining.lastIndex)]
                     _destination.value = current.copy(
@@ -643,11 +627,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 stripMetadata = currentSettings.secureSharingEnabled,
                 convertHeif = currentSettings.convertHeifToJpeg,
             )
-            result.onFailure { err ->
-                emitMessage("Share failed: ${err.message ?: "Unknown error"}")
-            }.onSuccess {
-                refreshCacheSize()
-            }
+            result.onFailure { err -> emitMessage("Share failed: ${err.message ?: "Unknown error"}") }
+                .onSuccess { refreshCacheSize() }
         }
     }
 
@@ -684,6 +665,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return VaultSecurityHelper.verifyPin(pin, current.pinHash, current.pinSalt)
     }
 
+    fun saveSketchCloudConfig(endpoint: String, apiKey: String) {
+        viewModelScope.launch {
+            settingsRepo.saveSketchCloudConfig(endpoint, apiKey)
+            emitMessage(
+                if (endpoint.isNotBlank() && apiKey.isNotBlank()) "Sketch cloud BYOK saved"
+                else "Sketch rendering set to On-Device only"
+            )
+        }
+    }
+
     fun setGooglePhotosBackup(enabled: Boolean) = viewModelScope.launch {
         settingsRepo.setGooglePhotosBackup(enabled)
         if (enabled) emitMessage("Google Photos backup preference enabled")
@@ -697,7 +688,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         settingsRepo.setAutoGroupFacesP2(enabled)
         if (enabled) {
             emitMessage("Auto-grouping faces enabled — indexing locally")
-            triggerFaceScan(_allMedia.value, silent = true)
+            triggerFaceScan(_allMedia.value, silent = true, forceReIndex = false)
         } else {
             cancelFaceScan()
             emitMessage("Background face indexing paused")
@@ -706,14 +697,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun scanFacesNow() {
         val items = _allMedia.value
-        if (items.isEmpty()) {
-            emitMessage("Load photos first to scan faces")
-            return
-        }
-        triggerFaceScan(items, silent = false)
+        if (items.isEmpty()) { emitMessage("Load photos first to scan faces"); return }
+        triggerFaceScan(items, silent = false, forceReIndex = false)
     }
 
-    private fun triggerFaceScan(media: List<MediaItem>, silent: Boolean) {
+    fun reIndexFacesNow() {
+        val items = _allMedia.value
+        if (items.isEmpty()) { emitMessage("Load photos first to re-index faces"); return }
+        triggerFaceScan(items, silent = false, forceReIndex = true)
+    }
+
+    private fun triggerFaceScan(media: List<MediaItem>, silent: Boolean, forceReIndex: Boolean) {
         if (!faceEngine.isAvailable) return
         val currentSettings = settings.value
         val imageUris = media
@@ -724,13 +718,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         faceScanJob?.cancel()
         faceScanJob = viewModelScope.launch {
-            if (!silent) emitMessage("Scanning ${imageUris.size} photos on-device...")
-            val result = faceEngine.scanLibrary(imageUris)
-            if (!silent) {
-                when (result) {
-                    is Phase2Result.Success -> emitMessage("Found ${result.value.size} people group(s)")
-                    is Phase2Result.Unavailable -> emitMessage(result.reason)
-                    is Phase2Result.NotImplemented -> emitMessage(result.detail)
+            aiScanMutex.withLock {
+                if (!silent) {
+                    emitMessage(if (forceReIndex) "Re-indexing faces with pose alignment..." else "Scanning ${imageUris.size} photos...")
+                }
+                val result = if (forceReIndex) faceEngine.reIndexLibrary(imageUris) else faceEngine.scanLibrary(imageUris)
+                if (!silent) {
+                    when (result) {
+                        is Phase2Result.Success -> emitMessage("Grouped into ${result.value.size} people cluster(s)")
+                        is Phase2Result.Unavailable -> emitMessage(result.reason)
+                        is Phase2Result.NotImplemented -> emitMessage(result.detail)
+                    }
                 }
             }
         }
@@ -763,6 +761,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun moveItemBetweenPeople(sourceClusterId: String, targetClusterId: String?, item: MediaItem) {
+        viewModelScope.launch {
+            faceEngine.moveItemToCluster(sourceClusterId, targetClusterId, item.uri)
+            emitMessage(if (targetClusterId == null) "Split into new person group" else "Moved photo to person")
+        }
+    }
+
     fun setFaceClusterHidden(clusterId: String, hidden: Boolean) {
         viewModelScope.launch {
             faceEngine.setClusterHidden(clusterId, hidden)
@@ -770,9 +775,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun toggleShowHiddenPeople() {
-        _showHiddenPeople.value = !_showHiddenPeople.value
-    }
+    fun toggleShowHiddenPeople() { _showHiddenPeople.value = !_showHiddenPeople.value }
 
     fun clearFaceClusters() {
         viewModelScope.launch {
@@ -782,14 +785,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // OCR Smart Search actions
     fun scanOcrNow() {
         val engine = ocrEngine ?: return
         val currentSettings = settings.value
         val candidates = _allMedia.value
             .filter { !it.isVideo && !SmartCollectionsEngine.isTrashed(it, currentSettings) }
             .filterNot { currentSettings.hiddenAlbumIds.contains(it.bucketId) && !currentSettings.showHiddenAlbums }
-            // Prioritize screenshots, receipts, documents first for immediate value
             .sortedByDescending { item ->
                 val text = "${item.displayName} ${item.bucketName} ${item.relativePath}".lowercase()
                 when {
@@ -800,17 +801,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             .map { it.uri }
 
-        if (candidates.isEmpty()) {
-            emitMessage("No photos to scan for text")
-            return
-        }
+        if (candidates.isEmpty()) { emitMessage("No photos to scan for text"); return }
         ocrScanJob?.cancel()
         ocrScanJob = viewModelScope.launch {
-            emitMessage("Indexing text on-device (OCR)...")
-            when (val res = engine.indexPhotos(candidates)) {
-                is Phase2Result.Success -> emitMessage("OCR indexed ${res.value} photo(s) with text")
-                is Phase2Result.Unavailable -> emitMessage(res.reason)
-                is Phase2Result.NotImplemented -> emitMessage(res.detail)
+            aiScanMutex.withLock {
+                emitMessage("Indexing text on-device (OCR)...")
+                when (val res = engine.indexPhotos(candidates)) {
+                    is Phase2Result.Success -> emitMessage("OCR indexed ${res.value} photo(s) with text")
+                    is Phase2Result.Unavailable -> emitMessage(res.reason)
+                    is Phase2Result.NotImplemented -> emitMessage(res.detail)
+                }
             }
         }
     }
@@ -823,7 +823,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Duplicate & Blurry Cleaner actions
     fun scanCleanerNow() {
         val scanner = qualityScanner ?: return
         val currentSettings = settings.value
@@ -833,8 +832,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         cleanerScanJob?.cancel()
         cleanerScanJob = viewModelScope.launch {
-            val report = scanner.scan(photos)
-            emitMessage("Cleaner found ${report.duplicateGroups.size} dup group(s), ${report.blurryItems.size} blurry")
+            aiScanMutex.withLock {
+                val report = scanner.scan(photos)
+                emitMessage("Cleaner found ${report.duplicateGroups.size} dup group(s), ${report.blurryItems.size} blurry")
+            }
         }
     }
 
@@ -868,6 +869,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return when {
             detail.smartType != null -> SmartCollectionsEngine.itemsForSmartCollection(detail.smartType, all, currentSettings)
             detail.smartTag != null -> SmartCollectionsEngine.itemsForSmartTag(detail.smartTag, all, currentSettings, ocrIndex.value)
+            detail.explicitItemUris != null -> {
+                val lookup = all.associateBy { it.uriString }
+                detail.explicitItemUris.mapNotNull { lookup[it] }
+                    .filterNot { SmartCollectionsEngine.isTrashed(it, currentSettings) }
+            }
             detail.customCollection != null -> SmartCollectionsEngine.itemsForCustomCollection(detail.customCollection, all, currentSettings)
             detail.faceClusterId != null -> {
                 val uris = faceClusters.value
@@ -885,9 +891,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun emitMessage(message: String) {
-        _messages.tryEmit(message)
-    }
+    fun emitMessage(message: String) { _messages.tryEmit(message) }
 
     fun onMediaExported(newUri: Uri) {
         emitMessage("Saved copy to Gallary")
