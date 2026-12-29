@@ -1,0 +1,492 @@
+package com.amoled.gallery.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.amoled.gallery.GalleryApp
+import com.amoled.gallery.data.AlbumFolder
+import com.amoled.gallery.data.CustomCollection
+import com.amoled.gallery.data.GallerySettings
+import com.amoled.gallery.data.MediaDateGroup
+import com.amoled.gallery.data.MediaFilter
+import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.data.MediaStoreRepository
+import com.amoled.gallery.data.SmartCollectionSummary
+import com.amoled.gallery.data.SmartCollectionType
+import com.amoled.gallery.data.SmartCollectionsEngine
+import com.amoled.gallery.data.StartupTab
+import com.amoled.gallery.util.CacheManager
+import com.amoled.gallery.util.SecureShareHelper
+import com.amoled.gallery.util.VaultSecurityHelper
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+sealed interface GalleryDestination {
+    data object Shell : GalleryDestination
+    data class Editor(val item: MediaItem) : GalleryDestination
+    data object Settings : GalleryDestination
+    data class CollectionDetail(
+        val title: String,
+        val subtitle: String = "",
+        val smartType: SmartCollectionType? = null,
+        val customCollection: CustomCollection? = null,
+        val bucketId: String? = null,
+    ) : GalleryDestination
+}
+
+data class GalleryUiState(
+    val isLoading: Boolean = false,
+    val hasMediaPermission: Boolean = false,
+    val settings: GallerySettings = GallerySettings(),
+    val activeTab: StartupTab = StartupTab.PHOTOS,
+    val destination: GalleryDestination = GalleryDestination.Shell,
+    val filter: MediaFilter = MediaFilter.ALL,
+    val searchOpen: Boolean = false,
+    val searchQuery: String = "",
+    val selectMode: Boolean = false,
+    val selectedUris: Set<String> = emptySet(),
+    val othersDrawerExpanded: Boolean = true,
+    val hiddenUnlockedThisSession: Boolean = false,
+    val cacheSizeLabel: String = "0.0 MB",
+
+    val allMedia: List<MediaItem> = emptyList(),
+    val filteredPhotos: List<MediaItem> = emptyList(),
+    val photoDateGroups: List<MediaDateGroup> = emptyList(),
+    val pinnedAlbums: List<AlbumFolder> = emptyList(),
+    val regularAlbums: List<AlbumFolder> = emptyList(),
+    val othersAlbums: List<AlbumFolder> = emptyList(),
+    val hiddenAlbums: List<AlbumFolder> = emptyList(),
+    val smartCollections: List<SmartCollectionSummary> = emptyList(),
+    val onThisDayCount: Int = 0,
+)
+
+class GalleryViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as GalleryApp
+    private val settingsRepo = app.settingsRepository
+    private val mediaRepo = app.mediaStoreRepository
+
+    private val _allMedia = MutableStateFlow<List<MediaItem>>(emptyList())
+    private val _isLoading = MutableStateFlow(false)
+    private val _hasPermission = MutableStateFlow(false)
+    private val _activeTab = MutableStateFlow(StartupTab.PHOTOS)
+    private val _startupTabInitialized = MutableStateFlow(false)
+    private val _destination = MutableStateFlow<GalleryDestination>(GalleryDestination.Shell)
+    private val _filter = MutableStateFlow(MediaFilter.ALL)
+    private val _searchOpen = MutableStateFlow(false)
+    private val _searchQuery = MutableStateFlow("")
+    private val _selectMode = MutableStateFlow(false)
+    private val _selectedUris = MutableStateFlow<Set<String>>(emptySet())
+    private val _othersExpanded = MutableStateFlow(true)
+    private val _hiddenUnlocked = MutableStateFlow(false)
+    private val _cacheSizeLabel = MutableStateFlow("0.0 MB")
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val messages = _messages.asSharedFlow()
+
+    val settings: StateFlow<GallerySettings> = settingsRepo.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, GallerySettings())
+
+    private val navState = combine(
+        _activeTab,
+        _destination,
+        _filter,
+        _searchOpen,
+        _searchQuery,
+    ) { tab, dest, filter, searchOpen, query ->
+        NavSnapshot(tab, dest, filter, searchOpen, query)
+    }
+
+    private val interactionState = combine(
+        _selectMode,
+        _selectedUris,
+        _othersExpanded,
+        _hiddenUnlocked,
+        _cacheSizeLabel,
+    ) { selectMode, selected, othersExpanded, hiddenUnlocked, cacheLabel ->
+        InteractionSnapshot(selectMode, selected, othersExpanded, hiddenUnlocked, cacheLabel)
+    }
+
+    val uiState: StateFlow<GalleryUiState> = combine(
+        _allMedia,
+        _isLoading,
+        _hasPermission,
+        settings,
+        combine(navState, interactionState) { n, i -> n to i },
+    ) { allMedia, isLoading, hasPermission, currentSettings, (nav, interaction) ->
+        val showHidden = currentSettings.showHiddenAlbums && interaction.hiddenUnlocked
+        val visibleMedia = allMedia.filter { item ->
+            !SmartCollectionsEngine.isTrashed(item, currentSettings) &&
+                (!currentSettings.hiddenAlbumIds.contains(item.bucketId) || showHidden)
+        }
+
+        val query = nav.searchQuery.trim().lowercase()
+        val matchesQuery: (MediaItem) -> Boolean = { item ->
+            query.isEmpty() ||
+                item.displayName.lowercase().contains(query) ||
+                item.bucketName.lowercase().contains(query) ||
+                item.mimeType.lowercase().contains(query) ||
+                item.badgeLabel.lowercase().contains(query)
+        }
+
+        val filteredPhotos = visibleMedia.filter { item ->
+            (nav.filter == MediaFilter.ALL || item.isCameraItem) && matchesQuery(item)
+        }
+
+        val groupedAlbums = allMedia
+            .filterNot { SmartCollectionsEngine.isTrashed(it, currentSettings) }
+            .groupBy { it.bucketId }
+            .map { (bucketId, items) ->
+                val newest = items.maxByOrNull { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+                val isHidden = currentSettings.hiddenAlbumIds.contains(bucketId)
+                AlbumFolder(
+                    bucketId = bucketId,
+                    name = newest?.bucketName ?: "Unsorted",
+                    itemCount = items.size,
+                    coverUri = newest?.uri,
+                    isPinned = currentSettings.pinnedAlbumIds.contains(bucketId),
+                    isInOthers = currentSettings.othersAlbumIds.contains(bucketId),
+                    isHidden = isHidden,
+                    latestDateSec = newest?.let { maxOf(it.dateAddedSec, it.dateModifiedSec) } ?: 0L,
+                )
+            }
+            .filter { album ->
+                query.isEmpty() || album.name.lowercase().contains(query)
+            }
+            .sortedByDescending { it.latestDateSec }
+
+        val nonHiddenAlbums = groupedAlbums.filterNot { it.isHidden }
+        val hiddenAlbums = if (showHidden) groupedAlbums.filter { it.isHidden } else emptyList()
+
+        GalleryUiState(
+            isLoading = isLoading,
+            hasMediaPermission = hasPermission,
+            settings = currentSettings,
+            activeTab = nav.tab,
+            destination = nav.destination,
+            filter = nav.filter,
+            searchOpen = nav.searchOpen,
+            searchQuery = nav.searchQuery,
+            selectMode = interaction.selectMode,
+            selectedUris = interaction.selectedUris,
+            othersDrawerExpanded = interaction.othersExpanded,
+            hiddenUnlockedThisSession = interaction.hiddenUnlocked,
+            cacheSizeLabel = interaction.cacheSizeLabel,
+            allMedia = allMedia,
+            filteredPhotos = filteredPhotos,
+            photoDateGroups = MediaStoreRepository.groupByDate(filteredPhotos),
+            pinnedAlbums = nonHiddenAlbums.filter { it.isPinned },
+            regularAlbums = nonHiddenAlbums.filter { !it.isPinned && !it.isInOthers },
+            othersAlbums = nonHiddenAlbums.filter { !it.isPinned && it.isInOthers },
+            hiddenAlbums = hiddenAlbums,
+            smartCollections = SmartCollectionsEngine.summarizeAll(allMedia, currentSettings),
+            onThisDayCount = SmartCollectionsEngine.onThisDayItems(allMedia, currentSettings).size,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GalleryUiState())
+
+    init {
+        viewModelScope.launch {
+            settings.collect { loaded ->
+                if (!_startupTabInitialized.value) {
+                    _activeTab.value = loaded.defaultStartupTab
+                    _startupTabInitialized.value = true
+                }
+            }
+        }
+        refreshCacheSize()
+    }
+
+    fun onPermissionResult(granted: Boolean) {
+        _hasPermission.value = granted
+        if (granted) refreshMedia()
+    }
+
+    fun refreshMedia() {
+        viewModelScope.launch {
+            _isLoading.value = true
+            _allMedia.value = mediaRepo.loadAllMedia()
+            _isLoading.value = false
+        }
+    }
+
+    fun switchTab(tab: StartupTab) {
+        _activeTab.value = tab
+        _destination.value = GalleryDestination.Shell
+        clearSelection()
+    }
+
+    fun openSettings() {
+        _destination.value = GalleryDestination.Settings
+    }
+
+    fun openEditor(item: MediaItem) {
+        _destination.value = GalleryDestination.Editor(item)
+    }
+
+    fun openAlbumDetail(album: AlbumFolder) {
+        _destination.value = GalleryDestination.CollectionDetail(
+            title = album.name,
+            subtitle = "${album.itemCount} items",
+            bucketId = album.bucketId,
+        )
+    }
+
+    fun openSmartCollection(type: SmartCollectionType) {
+        _destination.value = GalleryDestination.CollectionDetail(
+            title = type.title,
+            subtitle = if (type == SmartCollectionType.TRASH) "Auto-clears after 30 days" else "Smart Collection",
+            smartType = type,
+        )
+    }
+
+    fun openCustomCollection(collection: CustomCollection) {
+        _destination.value = GalleryDestination.CollectionDetail(
+            title = collection.name,
+            subtitle = "Custom · keyword: ${collection.keyword}",
+            customCollection = collection,
+        )
+    }
+
+    fun navigateBack() {
+        _destination.value = GalleryDestination.Shell
+        clearSelection()
+    }
+
+    fun setFilter(filter: MediaFilter) {
+        _filter.value = filter
+    }
+
+    fun toggleSearch() {
+        val next = !_searchOpen.value
+        _searchOpen.value = next
+        if (!next) _searchQuery.value = ""
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun toggleSelectMode() {
+        val next = !_selectMode.value
+        _selectMode.value = next
+        if (!next) _selectedUris.value = emptySet()
+    }
+
+    fun onTileTapped(item: MediaItem) {
+        if (_selectMode.value) {
+            toggleItemSelection(item)
+        } else {
+            openEditor(item)
+        }
+    }
+
+    fun onTileLongPressed(item: MediaItem) {
+        _selectMode.value = true
+        toggleItemSelection(item)
+    }
+
+    fun toggleItemSelection(item: MediaItem) {
+        val key = item.uri.toString()
+        val current = _selectedUris.value.toMutableSet()
+        if (!current.add(key)) current.remove(key)
+        _selectedUris.value = current
+        if (current.isEmpty()) _selectMode.value = false
+    }
+
+    fun selectAll(items: List<MediaItem>) {
+        _selectMode.value = true
+        _selectedUris.value = items.map { it.uri.toString() }.toSet()
+    }
+
+    fun clearSelection() {
+        _selectMode.value = false
+        _selectedUris.value = emptySet()
+    }
+
+    fun toggleOthersDrawer() {
+        _othersExpanded.value = !_othersExpanded.value
+    }
+
+    fun toggleAlbumPinned(bucketId: String) {
+        viewModelScope.launch { settingsRepo.toggleAlbumPinned(bucketId) }
+    }
+
+    fun setAlbumInOthers(bucketId: String, inOthers: Boolean) {
+        viewModelScope.launch { settingsRepo.setAlbumInOthers(bucketId, inOthers) }
+    }
+
+    fun setAlbumHidden(bucketId: String, hidden: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setAlbumHidden(bucketId, hidden)
+            emitMessage(if (hidden) "Album hidden inside gallery only" else "Album unhidden")
+        }
+    }
+
+    fun moveSelectedToTrash() {
+        val uris = _selectedUris.value
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            settingsRepo.moveItemsToTrash(uris)
+            clearSelection()
+            emitMessage("Moved ${uris.size} item(s) to Trash")
+        }
+    }
+
+    fun moveItemToTrash(item: MediaItem) {
+        viewModelScope.launch {
+            settingsRepo.moveItemsToTrash(listOf(item.uri.toString()))
+            emitMessage("Moved to Trash")
+        }
+    }
+
+    fun restoreFromTrash(uris: Collection<String>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            settingsRepo.restoreItemsFromTrash(uris)
+            clearSelection()
+            emitMessage("Restored ${uris.size} item(s)")
+        }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch {
+            settingsRepo.clearTrashEntries()
+            emitMessage("Gallery Trash cleared")
+        }
+    }
+
+    fun shareSelected() {
+        val selectedKeys = _selectedUris.value
+        val items = _allMedia.value.filter { selectedKeys.contains(it.uri.toString()) }
+        shareItems(items)
+    }
+
+    fun shareItems(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        val currentSettings = settings.value
+        viewModelScope.launch {
+            val result = SecureShareHelper.launchShare(
+                context = app,
+                items = items,
+                stripMetadata = currentSettings.secureSharingEnabled,
+                convertHeif = currentSettings.convertHeifToJpeg,
+            )
+            result.onFailure { err ->
+                emitMessage("Share failed: ${err.message ?: "Unknown error"}")
+            }.onSuccess {
+                refreshCacheSize()
+            }
+        }
+    }
+
+    fun addCustomCollection(name: String, keyword: String) {
+        viewModelScope.launch {
+            settingsRepo.addCustomCollection(name, keyword)
+            emitMessage("Added collection \"$name\"")
+        }
+    }
+
+    fun removeCustomCollection(collection: CustomCollection) {
+        viewModelScope.launch {
+            settingsRepo.removeCustomCollection(collection.id)
+            emitMessage("Removed \"${collection.name}\"")
+        }
+    }
+
+    fun setHiddenUnlocked(unlocked: Boolean) {
+        _hiddenUnlocked.value = unlocked
+        viewModelScope.launch {
+            settingsRepo.setShowHiddenAlbums(unlocked)
+        }
+    }
+
+    fun saveNewPin(pin: String) {
+        val salt = VaultSecurityHelper.generateSalt()
+        val hash = VaultSecurityHelper.hashPin(pin, salt)
+        viewModelScope.launch {
+            settingsRepo.saveVaultPin(hash, salt)
+            emitMessage("Vault PIN saved")
+        }
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val current = settings.value
+        return VaultSecurityHelper.verifyPin(pin, current.pinHash, current.pinSalt)
+    }
+
+    fun setGooglePhotosBackup(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setGooglePhotosBackup(enabled)
+        if (enabled) emitMessage("Google Photos backup preference enabled (connect via Google Photos app)")
+    }
+
+    fun setOnThisDay(enabled: Boolean) = viewModelScope.launch { settingsRepo.setOnThisDay(enabled) }
+    fun setSecureSharing(enabled: Boolean) = viewModelScope.launch { settingsRepo.setSecureSharing(enabled) }
+    fun setConvertHeif(enabled: Boolean) = viewModelScope.launch { settingsRepo.setConvertHeif(enabled) }
+    fun setAutoGroupFacesP2(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setAutoGroupFacesP2(enabled)
+        if (enabled) emitMessage("Phase 2 preference saved — on-device ML activates in Phase 2")
+    }
+    fun setGridColumns(columns: Int) = viewModelScope.launch { settingsRepo.setGridColumns(columns) }
+    fun setDefaultStartupTab(tab: StartupTab) = viewModelScope.launch { settingsRepo.setDefaultStartupTab(tab) }
+    fun setCacheLimitGb(limitGb: Float) = viewModelScope.launch { settingsRepo.setCacheLimitGb(limitGb) }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            val bytes = CacheManager.computeCacheBytes(app)
+            _cacheSizeLabel.value = CacheManager.formatBytes(bytes)
+        }
+    }
+
+    fun clearCache() {
+        viewModelScope.launch {
+            val remaining = CacheManager.clearCache(app)
+            _cacheSizeLabel.value = CacheManager.formatBytes(remaining)
+            emitMessage("Cache cleared")
+        }
+    }
+
+    fun itemsForDetail(detail: GalleryDestination.CollectionDetail): List<MediaItem> {
+        val currentSettings = settings.value
+        val all = _allMedia.value
+        return when {
+            detail.smartType != null -> SmartCollectionsEngine.itemsForSmartCollection(detail.smartType, all, currentSettings)
+            detail.customCollection != null -> SmartCollectionsEngine.itemsForCustomCollection(detail.customCollection, all, currentSettings)
+            detail.bucketId != null -> all.filter {
+                it.bucketId == detail.bucketId && !SmartCollectionsEngine.isTrashed(it, currentSettings)
+            }
+            else -> emptyList()
+        }
+    }
+
+    fun emitMessage(message: String) {
+        _messages.tryEmit(message)
+    }
+
+    fun onMediaExported(newUri: Uri) {
+        emitMessage("Saved edited copy to gallery")
+        refreshMedia()
+    }
+
+    private data class NavSnapshot(
+        val tab: StartupTab,
+        val destination: GalleryDestination,
+        val filter: MediaFilter,
+        val searchOpen: Boolean,
+        val searchQuery: String,
+    )
+
+    private data class InteractionSnapshot(
+        val selectMode: Boolean,
+        val selectedUris: Set<String>,
+        val othersExpanded: Boolean,
+        val hiddenUnlocked: Boolean,
+        val cacheSizeLabel: String,
+    )
+}

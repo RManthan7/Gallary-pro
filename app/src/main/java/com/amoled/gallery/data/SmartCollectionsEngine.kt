@@ -1,0 +1,112 @@
+package com.amoled.gallery.data
+
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+
+/**
+ * Lightweight metadata-driven Smart Collections engine for Phase 1.
+ * Avoids heavy ML while delivering Collages, Selfies, Portrait, HD & 4K Video,
+ * Trash, On This Day, and user-defined custom collections.
+ */
+object SmartCollectionsEngine {
+
+    const val TRASH_RETENTION_DAYS = 30L
+
+    fun itemsForSmartCollection(
+        type: SmartCollectionType,
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+    ): List<MediaItem> {
+        val visibleMedia = allMedia.filterNot { settings.hiddenAlbumIds.contains(it.bucketId) && !settings.showHiddenAlbums }
+        val nonTrashed = visibleMedia.filterNot { isTrashed(it, settings) }
+
+        return when (type) {
+            SmartCollectionType.COLLAGES -> nonTrashed.filter { item ->
+                matchesAny(item, "collage", "stitch", "grid", "layout", "picmix")
+            }
+            SmartCollectionType.SELFIES -> nonTrashed.filter { item ->
+                matchesAny(item, "selfie", "front", "cam_front", "mirror")
+            }
+            SmartCollectionType.PORTRAIT -> nonTrashed.filter { item ->
+                !item.isVideo && (
+                    matchesAny(item, "portrait", "bokeh", "depth", "pxl_portrait") ||
+                        (item.relativePath.contains("Portrait", ignoreCase = true))
+                    )
+            }
+            SmartCollectionType.HD_4K_VIDEO -> nonTrashed.filter { item ->
+                item.isHighDefVideo || item.is4KVideo
+            }
+            SmartCollectionType.TRASH -> allMedia.filter { isTrashed(it, settings) }
+        }
+    }
+
+    fun summarizeAll(
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+    ): List<SmartCollectionSummary> {
+        val nowMs = System.currentTimeMillis()
+        return SmartCollectionType.entries.map { type ->
+            val items = itemsForSmartCollection(type, allMedia, settings)
+            val trailingBadge = if (type == SmartCollectionType.TRASH && items.isNotEmpty()) {
+                val oldestMs = items.minOfOrNull { item ->
+                    settings.galleryTrashEntries[item.uri.toString()] ?: nowMs
+                } ?: nowMs
+                val elapsedDays = TimeUnit.MILLISECONDS.toDays((nowMs - oldestMs).coerceAtLeast(0L))
+                val daysLeft = (TRASH_RETENTION_DAYS - elapsedDays).coerceIn(0L, TRASH_RETENTION_DAYS)
+                "${items.size} · ${daysLeft}d"
+            } else {
+                items.size.toString()
+            }
+            SmartCollectionSummary(
+                type = type,
+                count = items.size,
+                trailingBadge = trailingBadge,
+                coverUri = items.firstOrNull()?.uri,
+            )
+        }
+    }
+
+    fun itemsForCustomCollection(
+        collection: CustomCollection,
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+    ): List<MediaItem> {
+        val term = collection.keyword.ifBlank { collection.name }.lowercase()
+        return allMedia.filter { item ->
+            !isTrashed(item, settings) &&
+                (!settings.hiddenAlbumIds.contains(item.bucketId) || settings.showHiddenAlbums) &&
+                (item.displayName.lowercase().contains(term) ||
+                    item.bucketName.lowercase().contains(term) ||
+                    item.relativePath.lowercase().contains(term) ||
+                    item.mimeType.lowercase().contains(term))
+        }
+    }
+
+    fun onThisDayItems(
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+    ): List<MediaItem> {
+        if (!settings.onThisDayEnabled) return emptyList()
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        return allMedia.filter { item ->
+            if (isTrashed(item, settings)) return@filter false
+            if (settings.hiddenAlbumIds.contains(item.bucketId) && !settings.showHiddenAlbums) return@filter false
+            val epochSec = maxOf(item.dateAddedSec, item.dateModifiedSec)
+            if (epochSec <= 0L) return@filter false
+            val date = Instant.ofEpochSecond(epochSec).atZone(zone).toLocalDate()
+            date.month == today.month && date.dayOfMonth == today.dayOfMonth && date.year < today.year
+        }
+    }
+
+    fun isTrashed(item: MediaItem, settings: GallerySettings): Boolean {
+        return item.isSystemTrashed || settings.galleryTrashEntries.containsKey(item.uriString)
+    }
+
+    private fun matchesAny(item: MediaItem, vararg tokens: String): Boolean {
+        val haystack = "${item.displayName} ${item.bucketName} ${item.relativePath}".lowercase()
+        return tokens.any { haystack.contains(it) }
+    }
+}
