@@ -2,11 +2,15 @@ package com.amoled.gallery.phase2
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,8 +18,8 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Real on-device StickerExtractor: lifts subject into a trimmed transparent PNG,
- * copies to Android ClipboardManager via FileProvider, and supports direct PNG sharing.
+ * Real on-device StickerExtractor: lifts subject into a trimmed, anti-aliased transparent PNG,
+ * copies to Android ClipboardManager via FileProvider, shares directly, or saves to Pictures/Gallary.
  */
 class OnDeviceStickerExtractor(private val context: Context) : StickerExtractor {
 
@@ -47,7 +51,7 @@ class OnDeviceStickerExtractor(private val context: Context) : StickerExtractor 
                 val uri = writeStickerPng(sticker)
                 withContext(Dispatchers.Main) {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = ClipData.newUri(context.contentResolver, "AMOLED Gallery Sticker", uri)
+                    val clip = ClipData.newUri(context.contentResolver, "Gallary Sticker", uri)
                     clipboard.setPrimaryClip(clip)
                 }
                 Phase2Result.Success(uri)
@@ -55,6 +59,31 @@ class OnDeviceStickerExtractor(private val context: Context) : StickerExtractor 
                 Phase2Result.Unavailable("Clipboard copy failed: ${e.message ?: "Error"}")
             }
         }
+
+    suspend fun saveStickerToGallery(sticker: ExtractedSticker): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, sticker.suggestedName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Gallary")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Failed to create MediaStore entry")
+            resolver.openOutputStream(uri)?.use { out ->
+                sticker.bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            } ?: throw IllegalStateException("Failed to write sticker PNG")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri
+        }
+    }
 
     suspend fun shareSticker(sticker: ExtractedSticker): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {

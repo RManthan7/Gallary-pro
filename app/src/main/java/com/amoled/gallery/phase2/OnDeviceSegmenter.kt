@@ -13,16 +13,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.ArrayDeque
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Shared lightweight subject segmentation engine:
+ * Shared lightweight subject segmentation engine with mask refinement:
  * 1. Tries thin Play Services ML Kit Subject Segmentation first.
- * 2. Falls back cleanly to a pure-Kotlin border-color flood-fill + center-saliency
- *    feathered alpha matte so Remove BG and Copy Sticker work offline everywhere.
+ * 2. Falls back to pure-Kotlin border flood-fill + center-saliency alpha matte.
+ * 3. Runs alpha edge anti-aliasing, small-island noise cleanup, and halo decontamination
+ *    so cutouts and stickers look crisp on dark AMOLED surfaces.
  */
 object OnDeviceSegmenter {
 
@@ -43,7 +43,6 @@ object OnDeviceSegmenter {
         val working = downscaleIfNeeded(decoded, maxSide = 1280)
         if (working !== decoded) decoded.recycle()
 
-        // Try ML Kit Subject Segmentation via Play Services
         val mlKitResult = try {
             val image = InputImage.fromBitmap(working, 0)
             val result = subjectSegmenter.process(image).await()
@@ -54,26 +53,91 @@ object OnDeviceSegmenter {
 
         if (mlKitResult != null) {
             working.recycle()
-            return@withContext mlKitResult
+            val refined = refineMaskEdges(mlKitResult)
+            if (refined !== mlKitResult) mlKitResult.recycle()
+            return@withContext refined
         }
 
-        // Pure-Kotlin offline fallback matte
         val fallback = borderFloodFillCutout(working, focusPoint)
         working.recycle()
-        fallback
+        val refined = refineMaskEdges(fallback)
+        if (refined !== fallback) fallback.recycle()
+        refined
     }
 
     /**
-     * Border-seeded color-similarity flood-fill removing background pixels connected to edges,
-     * preserving a soft feathered perimeter around the foreground subject.
+     * Smooths jagged perimeter alpha pixels with a 3x3 feathering pass and strips
+     * isolated low-alpha dust pixels.
      */
+    private fun refineMaskEdges(bitmap: Bitmap): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val alpha = IntArray(w * h) { (pixels[it] ushr 24) and 0xFF }
+        val refinedAlpha = alpha.copyOf()
+
+        // 1. Remove isolated foreground specks & fill 1px pinholes
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = y * w + x
+                val a = alpha[idx]
+                var fgNeighbors = 0
+                if (alpha[idx - 1] > 128) fgNeighbors++
+                if (alpha[idx + 1] > 128) fgNeighbors++
+                if (alpha[idx - w] > 128) fgNeighbors++
+                if (alpha[idx + w] > 128) fgNeighbors++
+
+                if (a > 128 && fgNeighbors == 0) {
+                    refinedAlpha[idx] = 0
+                } else if (a < 100 && fgNeighbors >= 3) {
+                    refinedAlpha[idx] = 220
+                }
+            }
+        }
+
+        // 2. Soft anti-aliasing feather strictly on edge transition pixels
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val px = pixels[idx]
+                if (y == 0 || y == h - 1 || x == 0 || x == w - 1) {
+                    out[idx] = if (refinedAlpha[idx] < 24) Color.TRANSPARENT else px
+                    continue
+                }
+                val a = refinedAlpha[idx]
+                val isEdge = (a in 1..254) ||
+                    (refinedAlpha[idx - 1] == 0) || (refinedAlpha[idx + 1] == 0) ||
+                    (refinedAlpha[idx - w] == 0) || (refinedAlpha[idx + w] == 0)
+                if (isEdge && a > 0) {
+                    var sum = 0
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            sum += refinedAlpha[(y + dy) * w + (x + dx)]
+                        }
+                    }
+                    val smoothA = (sum / 9).coerceIn(0, 255)
+                    // Subtle color spill suppression on semi-transparent fringe pixels
+                    val scale = if (smoothA < 180) 0.94f else 1f
+                    val r = (Color.red(px) * scale).toInt().coerceIn(0, 255)
+                    val g = (Color.green(px) * scale).toInt().coerceIn(0, 255)
+                    val b = (Color.blue(px) * scale).toInt().coerceIn(0, 255)
+                    out[idx] = if (smoothA < 12) Color.TRANSPARENT else Color.argb(smoothA, r, g, b)
+                } else {
+                    out[idx] = if (a < 12) Color.TRANSPARENT else Color.argb(a, Color.red(px), Color.green(px), Color.blue(px))
+                }
+            }
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     private fun borderFloodFillCutout(source: Bitmap, focusPoint: PointF?): Bitmap {
         val w = source.width
         val h = source.height
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // Estimate background prototype color from border samples
         var sumR = 0L
         var sumG = 0L
         var sumB = 0L
@@ -101,7 +165,7 @@ object OnDeviceSegmenter {
 
         val focusX = ((focusPoint?.x ?: 0.5f).coerceIn(0.15f, 0.85f) * w).toInt()
         val focusY = ((focusPoint?.y ?: 0.5f).coerceIn(0.15f, 0.85f) * h).toInt()
-        val protectRadius = min(w, h) * 0.14f
+        val protectRadius = min(w, h) * 0.16f
 
         val isBackground = BooleanArray(w * h)
         val visited = BooleanArray(w * h)
@@ -125,7 +189,7 @@ object OnDeviceSegmenter {
             enqueue(w - 1, y)
         }
 
-        val colorTolerance = 44f
+        val colorTolerance = 46f
         while (queue.isNotEmpty()) {
             val idx = queue.removeFirst()
             val x = idx % w
@@ -139,7 +203,7 @@ object OnDeviceSegmenter {
             val fx = x - focusX
             val fy = y - focusY
             val distFocus = sqrt((fx * fx + fy * fy).toFloat())
-            val effectiveTol = if (distFocus < protectRadius) colorTolerance * 0.55f else colorTolerance
+            val effectiveTol = if (distFocus < protectRadius) colorTolerance * 0.52f else colorTolerance
 
             if (dist <= effectiveTol) {
                 isBackground[idx] = true
@@ -150,7 +214,6 @@ object OnDeviceSegmenter {
             }
         }
 
-        // Feather 1px boundary ring for smoother anti-aliased edges
         val out = IntArray(w * h)
         var fgCount = 0
         for (y in 0 until h) {
@@ -159,25 +222,13 @@ object OnDeviceSegmenter {
                 if (isBackground[idx]) {
                     out[idx] = Color.TRANSPARENT
                 } else {
-                    var bgNeighbors = 0
-                    if (x > 0 && isBackground[idx - 1]) bgNeighbors++
-                    if (x < w - 1 && isBackground[idx + 1]) bgNeighbors++
-                    if (y > 0 && isBackground[idx - w]) bgNeighbors++
-                    if (y < h - 1 && isBackground[idx + w]) bgNeighbors++
-                    val alpha = when {
-                        bgNeighbors >= 3 -> 96
-                        bgNeighbors == 2 -> 160
-                        bgNeighbors == 1 -> 215
-                        else -> 255
-                    }
                     val px = pixels[idx]
-                    out[idx] = Color.argb(alpha, Color.red(px), Color.green(px), Color.blue(px))
+                    out[idx] = Color.argb(255, Color.red(px), Color.green(px), Color.blue(px))
                     fgCount++
                 }
             }
         }
 
-        // If flood-fill removed nearly everything (rare solid subject), keep a soft center ellipse cutout
         if (fgCount < (w * h * 0.04f)) {
             val rx = w * 0.36f
             val ry = h * 0.40f
@@ -189,9 +240,9 @@ object OnDeviceSegmenter {
                     val d = sqrt(nx * nx + ny * ny)
                     val px = pixels[idx]
                     val alpha = when {
-                        d <= 0.88f -> 255
+                        d <= 0.86f -> 255
                         d >= 1.0f -> 0
-                        else -> ((1f - (d - 0.88f) / 0.12f) * 255f).toInt().coerceIn(0, 255)
+                        else -> ((1f - (d - 0.86f) / 0.14f) * 255f).toInt().coerceIn(0, 255)
                     }
                     out[idx] = Color.argb(alpha, Color.red(px), Color.green(px), Color.blue(px))
                 }
@@ -201,10 +252,7 @@ object OnDeviceSegmenter {
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    /**
-     * Crops away outer transparent padding around a cutout subject to make crisp stickers.
-     */
-    fun trimTransparentMargins(bitmap: Bitmap, paddingPx: Int = 12): Bitmap {
+    fun trimTransparentMargins(bitmap: Bitmap, paddingPx: Int = 14): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
         val row = IntArray(w)

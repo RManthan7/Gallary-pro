@@ -86,7 +86,7 @@ fun PhotosScreen(
             !state.hasMediaPermission -> {
                 EmptyGalleryState(
                     title = "Grant media access",
-                    description = "Allow access to photos and videos so AMOLED Gallery can load your MediaStore library locally.",
+                    description = "Allow access to photos and videos so Gallary can load your MediaStore library locally.",
                     actionLabel = "Allow Photos & Videos",
                     onAction = onRequestPermission,
                 )

@@ -95,6 +95,7 @@ dependencies {
     // Thin Play Services ML Kit clients (no oversized bundled native blobs)
     implementation(libs.play.services.mlkit.face.detection)
     implementation(libs.play.services.mlkit.subject.segmentation)
+    implementation(libs.play.services.mlkit.text.recognition)
 
     implementation(libs.coil.compose)
     implementation(libs.coil.video)

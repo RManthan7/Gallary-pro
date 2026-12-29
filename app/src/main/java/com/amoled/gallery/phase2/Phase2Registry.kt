@@ -3,8 +3,8 @@ package com.amoled.gallery.phase2
 import android.content.Context
 
 /**
- * Central registry exposing Phase 2 on-device ML capabilities.
- * Initialized with real lightweight implementations in GalleryApp.onCreate().
+ * Central registry exposing on-device AI capabilities for Gallary.
+ * Initialized with lightweight Play Services ML Kit + pure-Kotlin engines in GalleryApp.onCreate().
  */
 object Phase2Registry {
     @Volatile
@@ -24,6 +24,14 @@ object Phase2Registry {
         private set
 
     @Volatile
+    var ocrSearchEngine: OcrSearchEngine? = null
+        private set
+
+    @Volatile
+    var mediaQualityScanner: MediaQualityScanner? = null
+        private set
+
+    @Volatile
     private var initialized = false
 
     fun initialize(context: Context) {
@@ -35,6 +43,8 @@ object Phase2Registry {
             stickerExtractor = OnDeviceStickerExtractor(appContext)
             backgroundRemover = OnDeviceBackgroundRemover(appContext)
             objectEraser = InpaintingObjectEraser(appContext)
+            ocrSearchEngine = OcrSearchEngine(appContext)
+            mediaQualityScanner = MediaQualityScanner(appContext)
             initialized = true
         }
     }

@@ -105,8 +105,64 @@ object SmartCollectionsEngine {
         return item.isSystemTrashed || settings.galleryTrashEntries.containsKey(item.uriString)
     }
 
+    fun itemsForSmartTag(
+        tag: SmartTag,
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+        ocrIndex: Map<String, String> = emptyMap(),
+    ): List<MediaItem> {
+        val visible = allMedia.filter {
+            !isTrashed(it, settings) &&
+                (!settings.hiddenAlbumIds.contains(it.bucketId) || settings.showHiddenAlbums)
+        }
+        return when (tag) {
+            SmartTag.SCREENSHOTS -> visible.filter { item ->
+                matchesAny(item, "screenshot", "screen_shot", "screen capture")
+            }
+            SmartTag.RECEIPTS -> visible.filter { item ->
+                !item.isVideo && (
+                    matchesAny(item, "receipt", "invoice", "bill", "payment", "order") ||
+                        ocrMatchesAny(ocrIndex[item.uriString], "receipt", "invoice", "subtotal", "grand total", "total due", "tax invoice", "paid", "upi", "₹")
+                    )
+            }
+            SmartTag.DOCUMENTS -> visible.filter { item ->
+                !item.isVideo && (
+                    matchesAny(item, "document", "scan", "camscanner", "adobe scan", "note", "id_card", "passport", "license") ||
+                        ocrMatchesAny(ocrIndex[item.uriString], "certificate", "agreement", "statement", "signature", "policy", "form", "application", "account number")
+                    )
+            }
+        }
+    }
+
+    fun summarizeSmartTags(
+        allMedia: List<MediaItem>,
+        settings: GallerySettings,
+        ocrIndex: Map<String, String> = emptyMap(),
+    ): List<SmartTagSummary> = SmartTag.entries.map { tag ->
+        SmartTagSummary(
+            tag = tag,
+            count = itemsForSmartTag(tag, allMedia, settings, ocrIndex).size,
+        )
+    }
+
+    private fun ocrMatchesAny(text: String?, vararg tokens: String): Boolean {
+        if (text.isNullOrBlank()) return false
+        return tokens.any { text.contains(it) }
+    }
+
     private fun matchesAny(item: MediaItem, vararg tokens: String): Boolean {
         val haystack = "${item.displayName} ${item.bucketName} ${item.relativePath}".lowercase()
         return tokens.any { haystack.contains(it) }
     }
 }
+
+enum class SmartTag(val id: String, val title: String) {
+    RECEIPTS("tag_receipts", "Receipts"),
+    SCREENSHOTS("tag_screenshots", "Screenshots"),
+    DOCUMENTS("tag_documents", "Documents"),
+}
+
+data class SmartTagSummary(
+    val tag: SmartTag,
+    val count: Int,
+)

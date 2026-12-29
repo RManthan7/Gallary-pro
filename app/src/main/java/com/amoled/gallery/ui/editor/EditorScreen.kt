@@ -30,9 +30,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Flip
@@ -84,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.phase2.AutoEnhanceAnalyzer
 import com.amoled.gallery.phase2.ExtractedSticker
 import com.amoled.gallery.phase2.InpaintingObjectEraser
 import com.amoled.gallery.phase2.OnDeviceStickerExtractor
@@ -120,16 +123,18 @@ fun EditorScreen(
     val activeStrokePoints = remember { mutableStateListOf<Offset>() }
     val activeErasePoints = remember { mutableStateListOf<Offset>() }
 
-    // Modified base bitmap (from Smart Object Erase or Remove BG Apply) + single-step undo history
+    // Undo / Redo stacks for Draw, Erase masks, and applied AI bitmaps
+    val drawRedoStack = remember(item.uriString) { mutableStateListOf<EditorStroke>() }
+    val eraseRedoStack = remember(item.uriString) { mutableStateListOf<EditorStroke>() }
     var workingBaseBitmap by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
     val bitmapUndoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
+    val bitmapRedoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
 
     var isSaving by remember { mutableStateOf(false) }
     var isProcessingAi by remember { mutableStateOf(false) }
     var processingLabel by remember { mutableStateOf("") }
     var showTextDialog by remember { mutableStateOf(false) }
 
-    // Phase 2 modal previews
     var stickerPreview by remember { mutableStateOf<ExtractedSticker?>(null) }
     var removeBgPreview by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -145,6 +150,25 @@ fun EditorScreen(
             saturation = state.saturation,
             temperature = state.temperature,
         ).array
+    }
+
+    fun triggerAutoEnhance() {
+        if (item.isVideo || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = "Analyzing lighting..."
+            val suggestion = AutoEnhanceAnalyzer.analyze(context, item.uri, workingBaseBitmap)
+            isProcessingAi = false
+            state = state.copy(
+                activeTool = EditorTool.ADJUST,
+                activePreset = AdjustPreset.ORIGINAL,
+                brightness = suggestion.brightness,
+                contrast = suggestion.contrast,
+                saturation = suggestion.saturation,
+                temperature = suggestion.temperature,
+            )
+            onNotify(suggestion.summary)
+        }
     }
 
     fun triggerStickerExtraction(point: PointF) {
@@ -186,7 +210,7 @@ fun EditorScreen(
         }
         scope.launch {
             isProcessingAi = true
-            processingLabel = "Erasing masked area..."
+            processingLabel = "Inpainting masked area..."
             try {
                 val baseBitmap = withContext(Dispatchers.IO) {
                     workingBaseBitmap?.copy(Bitmap.Config.ARGB_8888, true)
@@ -200,6 +224,8 @@ fun EditorScreen(
                 maskBitmap.recycle()
 
                 bitmapUndoStack.add(workingBaseBitmap)
+                bitmapRedoStack.clear()
+                eraseRedoStack.clear()
                 workingBaseBitmap = erased
                 state = state.copy(eraseStrokes = emptyList())
                 onNotify("Object erased — tap Save to keep copy")
@@ -215,7 +241,7 @@ fun EditorScreen(
         modifier = modifier
             .fillMaxSize()
             .background(AmoledPalette.Scrim)
-            .padding(16.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         // Header (Back · filename · Share · Save)
@@ -242,11 +268,11 @@ fun EditorScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 IconButton(
                     onClick = { onShare(item) },
@@ -300,23 +326,19 @@ fun EditorScreen(
                             modifier = Modifier.size(14.dp),
                         )
                     } else {
-                        Text(
-                            text = "Save",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AmoledPalette.OnPrimary,
-                        )
+                        Text("Save", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnPrimary)
                     }
                 }
             }
         }
 
-        // Main preview canvas + Phase 2 AI chips
+        // Main preview canvas + AI action chips
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(
@@ -375,7 +397,6 @@ fun EditorScreen(
                         )
                     }
 
-                    // Long-press sticker extraction gesture when not actively brushing
                     val touchOverlayModifier = when (state.activeTool) {
                         EditorTool.DRAW -> Modifier.pointerInput(
                             state.activeTool,
@@ -411,6 +432,7 @@ fun EditorScreen(
                                             strokeWidthFraction = state.brushWidthFraction * state.brushStyle.widthMultiplier,
                                         )
                                         state = state.copy(strokes = state.strokes + newStroke)
+                                        drawRedoStack.clear()
                                     }
                                     activeStrokePoints.clear()
                                 },
@@ -446,6 +468,7 @@ fun EditorScreen(
                                             strokeWidthFraction = state.eraseBrushWidthFraction,
                                         )
                                         state = state.copy(eraseStrokes = state.eraseStrokes + maskStroke)
+                                        eraseRedoStack.clear()
                                     }
                                     activeErasePoints.clear()
                                 },
@@ -467,11 +490,21 @@ fun EditorScreen(
                     }
 
                     Canvas(modifier = Modifier.fillMaxSize().then(touchOverlayModifier)) {
-                        fun drawNormalizedStroke(points: List<Offset>, color: Color, alpha: Float, widthFrac: Float) {
+                        // Quadratic Bézier smoothing eliminates jagged freehand brush corners
+                        fun drawSmoothStroke(points: List<Offset>, color: Color, alpha: Float, widthFrac: Float) {
                             if (points.size < 2) return
                             val path = Path().apply {
-                                moveTo(points.first().x * size.width, points.first().y * size.height)
-                                points.drop(1).forEach { lineTo(it.x * size.width, it.y * size.height) }
+                                val startX = points.first().x * size.width
+                                val startY = points.first().y * size.height
+                                moveTo(startX, startY)
+                                for (i in 1 until points.size - 1) {
+                                    val currX = points[i].x * size.width
+                                    val currY = points[i].y * size.height
+                                    val nextX = points[i + 1].x * size.width
+                                    val nextY = points[i + 1].y * size.height
+                                    quadraticTo(currX, currY, (currX + nextX) * 0.5f, (currY + nextY) * 0.5f)
+                                }
+                                lineTo(points.last().x * size.width, points.last().y * size.height)
                             }
                             drawPath(
                                 path = path,
@@ -485,10 +518,10 @@ fun EditorScreen(
                         }
 
                         state.strokes.forEach { s ->
-                            drawNormalizedStroke(s.points, s.color, s.alpha, s.strokeWidthFraction)
+                            drawSmoothStroke(s.points, s.color, s.alpha, s.strokeWidthFraction)
                         }
                         if (activeStrokePoints.size >= 2) {
-                            drawNormalizedStroke(
+                            drawSmoothStroke(
                                 activeStrokePoints,
                                 state.brushColor,
                                 state.brushStyle.alpha,
@@ -496,12 +529,11 @@ fun EditorScreen(
                             )
                         }
 
-                        // Erase mask preview overlay
                         state.eraseStrokes.forEach { s ->
-                            drawNormalizedStroke(s.points, AmoledPalette.Error, 0.55f, s.strokeWidthFraction)
+                            drawSmoothStroke(s.points, AmoledPalette.Error, 0.55f, s.strokeWidthFraction)
                         }
                         if (activeErasePoints.size >= 2) {
-                            drawNormalizedStroke(
+                            drawSmoothStroke(
                                 activeErasePoints,
                                 AmoledPalette.Error,
                                 0.55f,
@@ -509,7 +541,6 @@ fun EditorScreen(
                             )
                         }
 
-                        // Crop guide frame
                         if (state.activeTool == EditorTool.CROP) {
                             val left = state.cropLeft * size.width
                             val top = state.cropTop * size.height
@@ -540,7 +571,6 @@ fun EditorScreen(
                         }
                     }
 
-                    // Draggable text overlays
                     state.textOverlays.forEach { overlay ->
                         Text(
                             text = overlay.text,
@@ -597,18 +627,43 @@ fun EditorScreen(
                 }
             }
 
-            // Phase 2 live AI action chips
+            // Crisp AI action chips (Auto-Enhance, Copy Sticker, Remove BG, Smart Erase, Undo/Redo AI)
             if (!item.isVideo) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
-                    Phase2Chip("Copy Sticker") { triggerStickerExtraction(PointF(0.5f, 0.5f)) }
-                    Phase2Chip("Remove BG") { triggerRemoveBg() }
-                    Phase2Chip("Smart Erase") { state = state.copy(activeTool = EditorTool.ERASE) }
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(AmoledPalette.Primary.copy(alpha = 0.2f))
+                            .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.6f), CircleShape)
+                            .clickable(onClick = ::triggerAutoEnhance)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = AmoledPalette.Primary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text("Auto-Enhance", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+                    }
+                    AiChip("Copy Sticker") { triggerStickerExtraction(PointF(0.5f, 0.5f)) }
+                    AiChip("Remove BG") { triggerRemoveBg() }
+                    AiChip("Smart Erase") { state = state.copy(activeTool = EditorTool.ERASE) }
                     if (bitmapUndoStack.isNotEmpty()) {
-                        Phase2Chip("Undo AI") {
+                        AiChip("Undo AI") {
+                            bitmapRedoStack.add(workingBaseBitmap)
                             workingBaseBitmap = bitmapUndoStack.removeAt(bitmapUndoStack.lastIndex)
+                        }
+                    }
+                    if (bitmapRedoStack.isNotEmpty()) {
+                        AiChip("Redo AI") {
+                            bitmapUndoStack.add(workingBaseBitmap)
+                            workingBaseBitmap = bitmapRedoStack.removeAt(bitmapRedoStack.lastIndex)
                         }
                     }
                 }
@@ -622,7 +677,7 @@ fun EditorScreen(
                 .clip(RoundedCornerShape(AmoledRadius.Md))
                 .background(AmoledPalette.SurfaceContainerLow)
                 .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md))
-                .padding(12.dp),
+                .padding(10.dp),
         ) {
             when (state.activeTool) {
                 EditorTool.CROP -> CropControls(state = state, onUpdate = { state = it })
@@ -632,17 +687,55 @@ fun EditorScreen(
                     onAddText = { showTextDialog = true },
                     onUpdate = { state = it },
                 )
-                EditorTool.DRAW -> DrawControls(state = state, onUpdate = { state = it })
+                EditorTool.DRAW -> DrawControls(
+                    state = state,
+                    canRedo = drawRedoStack.isNotEmpty(),
+                    onUpdate = { state = it },
+                    onUndo = {
+                        if (state.strokes.isNotEmpty()) {
+                            drawRedoStack.add(state.strokes.last())
+                            state = state.copy(strokes = state.strokes.dropLast(1))
+                        }
+                    },
+                    onRedo = {
+                        if (drawRedoStack.isNotEmpty()) {
+                            val restored = drawRedoStack.removeAt(drawRedoStack.lastIndex)
+                            state = state.copy(strokes = state.strokes + restored)
+                        }
+                    },
+                    onClear = {
+                        drawRedoStack.clear()
+                        state = state.copy(strokes = emptyList())
+                    },
+                )
                 EditorTool.ERASE -> EraseControls(
                     isVideo = item.isVideo,
                     state = state,
-                    canUndoApplied = bitmapUndoStack.isNotEmpty(),
+                    canUndo = state.eraseStrokes.isNotEmpty() || bitmapUndoStack.isNotEmpty(),
+                    canRedo = eraseRedoStack.isNotEmpty() || bitmapRedoStack.isNotEmpty(),
                     onUpdate = { state = it },
                     onApplyErase = ::applySmartErase,
-                    onUndoApplied = {
-                        if (bitmapUndoStack.isNotEmpty()) {
+                    onUndo = {
+                        if (state.eraseStrokes.isNotEmpty()) {
+                            eraseRedoStack.add(state.eraseStrokes.last())
+                            state = state.copy(eraseStrokes = state.eraseStrokes.dropLast(1))
+                        } else if (bitmapUndoStack.isNotEmpty()) {
+                            bitmapRedoStack.add(workingBaseBitmap)
                             workingBaseBitmap = bitmapUndoStack.removeAt(bitmapUndoStack.lastIndex)
                         }
+                    },
+                    onRedo = {
+                        if (eraseRedoStack.isNotEmpty()) {
+                            val restored = eraseRedoStack.removeAt(eraseRedoStack.lastIndex)
+                            state = state.copy(eraseStrokes = state.eraseStrokes + restored)
+                        } else if (bitmapRedoStack.isNotEmpty()) {
+                            bitmapUndoStack.add(workingBaseBitmap)
+                            workingBaseBitmap = bitmapRedoStack.removeAt(bitmapRedoStack.lastIndex)
+                        }
+                    },
+                    onClear = {
+                        eraseRedoStack.clear()
+                        state = state.copy(eraseStrokes = emptyList())
                     },
                 )
                 EditorTool.TRIM -> TrimControls(item = item, state = state, onUpdate = { state = it })
@@ -653,7 +746,7 @@ fun EditorScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp),
+                .padding(top = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             EditorTool.entries.forEach { tool ->
@@ -663,11 +756,16 @@ fun EditorScreen(
                         .weight(1f)
                         .clip(RoundedCornerShape(AmoledRadius.Md))
                         .background(
-                            if (selected) AmoledPalette.Primary.copy(alpha = 0.2f)
+                            if (selected) AmoledPalette.Primary.copy(alpha = 0.22f)
                             else AmoledPalette.SurfaceContainerHigh
                         )
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) AmoledPalette.Primary.copy(alpha = 0.55f) else Color.Transparent,
+                            shape = RoundedCornerShape(AmoledRadius.Md),
+                        )
                         .clickable { state = state.copy(activeTool = tool) }
-                        .padding(vertical = 10.dp),
+                        .padding(vertical = 9.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -716,6 +814,15 @@ fun EditorScreen(
                     stickerPreview = null
                 }
             },
+            onSave = {
+                scope.launch {
+                    val extractor = Phase2Registry.stickerExtractor as? OnDeviceStickerExtractor
+                    val res = extractor?.saveStickerToGallery(sticker)
+                    stickerPreview = null
+                    res?.onSuccess(onSaved)
+                        ?.onFailure { onNotify("Save failed: ${it.message}") }
+                }
+            },
             onShare = {
                 scope.launch {
                     val extractor = Phase2Registry.stickerExtractor as? OnDeviceStickerExtractor
@@ -734,6 +841,7 @@ fun EditorScreen(
             onDismiss = { removeBgPreview = null },
             onApplyToCanvas = {
                 bitmapUndoStack.add(workingBaseBitmap)
+                bitmapRedoStack.clear()
                 workingBaseBitmap = cutout
                 removeBgPreview = null
                 onNotify("Background removed on canvas — tap Save to export PNG")
@@ -767,7 +875,17 @@ private fun buildEraseMaskBitmap(width: Int, height: Int, strokes: List<EditorSt
         val path = AndroidPath().apply {
             val first = stroke.points.first()
             moveTo(first.x * width, first.y * height)
-            stroke.points.drop(1).forEach { pt -> lineTo(pt.x * width, pt.y * height) }
+            for (i in 1 until stroke.points.size - 1) {
+                val curr = stroke.points[i]
+                val next = stroke.points[i + 1]
+                quadTo(
+                    curr.x * width,
+                    curr.y * height,
+                    (curr.x + next.x) * 0.5f * width,
+                    (curr.y + next.y) * 0.5f * height,
+                )
+            }
+            lineTo(stroke.points.last().x * width, stroke.points.last().y * height)
         }
         paint.strokeWidth = (stroke.strokeWidthFraction * width).coerceAtLeast(10f)
         canvas.drawPath(path, paint)
@@ -800,6 +918,7 @@ private fun StickerPreviewDialog(
     sticker: ExtractedSticker,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
+    onSave: () -> Unit,
     onShare: () -> Unit,
 ) {
     AlertDialog(
@@ -807,21 +926,31 @@ private fun StickerPreviewDialog(
         containerColor = AmoledPalette.SurfaceContainer,
         title = { Text("Sticker Ready", color = AmoledPalette.OnSurface) },
         text = {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(AmoledRadius.Md))
-                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), RoundedCornerShape(AmoledRadius.Md)),
-                contentAlignment = Alignment.Center,
-            ) {
-                CheckerboardBackground(modifier = Modifier.fillMaxSize())
-                Image(
-                    bitmap = sticker.bitmap.asImageBitmap(),
-                    contentDescription = "Extracted sticker preview",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(12.dp),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(RoundedCornerShape(AmoledRadius.Md))
+                        .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), RoundedCornerShape(AmoledRadius.Md)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                    Image(
+                        bitmap = sticker.bitmap.asImageBitmap(),
+                        contentDescription = "Extracted sticker preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onSave, modifier = Modifier.weight(1f)) {
+                        Text("Save PNG", color = AmoledPalette.Primary, maxLines = 1)
+                    }
+                    OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) {
+                        Text("Share", color = AmoledPalette.OnSurface, maxLines = 1)
+                    }
+                }
             }
         },
         confirmButton = {
@@ -834,10 +963,7 @@ private fun StickerPreviewDialog(
             ) { Text("Copy PNG") }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onShare) { Text("Share", color = AmoledPalette.Primary) }
-                TextButton(onClick = onDismiss) { Text("Close", color = AmoledPalette.OnSurfaceVariant) }
-            }
+            TextButton(onClick = onDismiss) { Text("Close", color = AmoledPalette.OnSurfaceVariant) }
         },
     )
 }
@@ -919,7 +1045,7 @@ private fun RemoveBgPreviewDialog(
 }
 
 @Composable
-private fun Phase2Chip(label: String, onClick: () -> Unit) {
+private fun AiChip(label: String, onClick: () -> Unit) {
     Text(
         text = label,
         style = MaterialTheme.typography.labelSmall,
@@ -936,10 +1062,13 @@ private fun Phase2Chip(label: String, onClick: () -> Unit) {
 private fun EraseControls(
     isVideo: Boolean,
     state: EditorState,
-    canUndoApplied: Boolean,
+    canUndo: Boolean,
+    canRedo: Boolean,
     onUpdate: (EditorState) -> Unit,
     onApplyErase: () -> Unit,
-    onUndoApplied: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClear: () -> Unit,
 ) {
     if (isVideo) {
         Text(
@@ -949,9 +1078,9 @@ private fun EraseControls(
         )
         return
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "Paint over an object to remove it locally via inpainting.",
+            text = "Paint over an object to remove it locally via smooth inpainting.",
             style = MaterialTheme.typography.bodySmall,
             color = AmoledPalette.OnSurfaceVariant,
         )
@@ -963,24 +1092,15 @@ private fun EraseControls(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        if (state.eraseStrokes.isNotEmpty()) {
-                            onUpdate(state.copy(eraseStrokes = state.eraseStrokes.dropLast(1)))
-                        } else if (canUndoApplied) {
-                            onUndoApplied()
-                        }
-                    },
-                    enabled = state.eraseStrokes.isNotEmpty() || canUndoApplied,
-                ) {
-                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", tint = if (canUndo) AmoledPalette.OnSurface else AmoledPalette.Outline)
                 }
-                OutlinedButton(
-                    onClick = { onUpdate(state.copy(eraseStrokes = emptyList())) },
-                    enabled = state.eraseStrokes.isNotEmpty(),
-                ) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = AmoledPalette.Error, modifier = Modifier.size(16.dp))
+                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo", tint = if (canRedo) AmoledPalette.OnSurface else AmoledPalette.Outline)
+                }
+                IconButton(onClick = onClear, enabled = state.eraseStrokes.isNotEmpty(), modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear mask", tint = if (state.eraseStrokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline)
                 }
             }
             Button(
@@ -1043,17 +1163,13 @@ private fun CropControls(state: EditorState, onUpdate: (EditorState) -> Unit) {
         ) {
             IconButton(
                 onClick = { onUpdate(state.copy(rotationDegrees = (state.rotationDegrees + 90) % 360)) },
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(AmoledPalette.SurfaceContainerHigh),
+                modifier = Modifier.clip(CircleShape).background(AmoledPalette.SurfaceContainerHigh),
             ) {
                 Icon(Icons.AutoMirrored.Outlined.RotateRight, contentDescription = "Rotate 90°", tint = AmoledPalette.Primary)
             }
             IconButton(
                 onClick = { onUpdate(state.copy(flipHorizontal = !state.flipHorizontal)) },
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(AmoledPalette.SurfaceContainerHigh),
+                modifier = Modifier.clip(CircleShape).background(AmoledPalette.SurfaceContainerHigh),
             ) {
                 Icon(Icons.Outlined.Flip, contentDescription = "Flip horizontal", tint = AmoledPalette.OnSurface)
             }
@@ -1075,18 +1191,14 @@ private fun CropControls(state: EditorState, onUpdate: (EditorState) -> Unit) {
                     }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
-            Text(
-                text = "${state.rotationDegrees}°",
-                style = MonoSmTextStyle,
-                color = AmoledPalette.Primary,
-            )
+            Text(text = "${state.rotationDegrees}°", style = MonoSmTextStyle, color = AmoledPalette.Primary)
         }
     }
 }
 
 @Composable
 private fun AdjustControls(state: EditorState, onUpdate: (EditorState) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1164,8 +1276,15 @@ private fun TextControls(
 }
 
 @Composable
-private fun DrawControls(state: EditorState, onUpdate: (EditorState) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+private fun DrawControls(
+    state: EditorState,
+    canRedo: Boolean,
+    onUpdate: (EditorState) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1187,17 +1306,14 @@ private fun DrawControls(state: EditorState, onUpdate: (EditorState) -> Unit) {
                 }
             }
             Row {
-                IconButton(
-                    onClick = { if (state.strokes.isNotEmpty()) onUpdate(state.copy(strokes = state.strokes.dropLast(1))) },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo stroke", tint = AmoledPalette.OnSurface)
+                IconButton(onClick = onUndo, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo stroke", tint = if (state.strokes.isNotEmpty()) AmoledPalette.OnSurface else AmoledPalette.Outline)
                 }
-                IconButton(
-                    onClick = { onUpdate(state.copy(strokes = emptyList())) },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear strokes", tint = AmoledPalette.Error)
+                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo stroke", tint = if (canRedo) AmoledPalette.OnSurface else AmoledPalette.Outline)
+                }
+                IconButton(onClick = onClear, enabled = state.strokes.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear strokes", tint = if (state.strokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline)
                 }
             }
         }

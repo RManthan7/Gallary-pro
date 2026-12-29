@@ -7,12 +7,13 @@ import com.amoled.gallery.util.HeifConverter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.sqrt
+import kotlin.random.Random
 
 /**
  * Pure-Kotlin iterative boundary-diffusion inpainting engine (zero extra native blobs).
- * Works cleanly on-device: dilates the user's brush mask slightly, fills masked pixels
- * inward from known perimeter neighbors in multi-pass sweeps, then softens transitions.
+ * Dilates the user's brush mask slightly, fills inward from perimeter neighbors,
+ * runs harmonic Laplacian relaxation, and adds subtle boundary-matched micro-grain.
  */
 class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
 
@@ -31,9 +32,6 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
             }
         }
 
-    /**
-     * Erases masked pixels directly from an in-memory Bitmap (supports repeated undoable erases).
-     */
     suspend fun eraseFromBitmap(sourceBitmap: Bitmap, maskBitmap: Bitmap): Bitmap =
         withContext(Dispatchers.IO) {
             val working = OnDeviceSegmenter.downscaleIfNeeded(sourceBitmap, maxSide = 960)
@@ -48,25 +46,22 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
             working.getPixels(pixels, 0, w, 0, 0, w, h)
             scaledMask.getPixels(maskPx, 0, w, 0, 0, w, h)
 
-            // Build binary mask (dilate by 1px for cleaner halo removal)
-            val rawMask = BooleanArray(w * h) { (maskPx[it] ushr 24) > 30 }
-            val mask = BooleanArray(w * h)
-            var maskedCount = 0
-            for (y in 0 until h) {
-                for (x in 0 until w) {
-                    val idx = y * w + x
-                    var m = rawMask[idx]
-                    if (!m) {
-                        if ((x > 0 && rawMask[idx - 1]) || (x < w - 1 && rawMask[idx + 1]) ||
-                            (y > 0 && rawMask[idx - w]) || (y < h - 1 && rawMask[idx + w])
-                        ) {
-                            m = true
+            // Build binary mask with 2px dilation for cleaner halo elimination
+            var rawMask = BooleanArray(w * h) { (maskPx[it] ushr 24) > 26 }
+            repeat(2) {
+                val next = rawMask.copyOf()
+                for (y in 1 until h - 1) {
+                    for (x in 1 until w - 1) {
+                        val idx = y * w + x
+                        if (!rawMask[idx] && (rawMask[idx - 1] || rawMask[idx + 1] || rawMask[idx - w] || rawMask[idx + w])) {
+                            next[idx] = true
                         }
                     }
-                    mask[idx] = m
-                    if (m) maskedCount++
                 }
+                rawMask = next
             }
+            val mask = rawMask
+            val maskedCount = mask.count { it }
 
             if (scaledMask !== maskBitmap) scaledMask.recycle()
             if (maskedCount == 0) {
@@ -75,12 +70,32 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
                 }
             }
 
+            // Estimate subtle luminance noise from perimeter ring to avoid plastic flat patches
+            var ringSum = 0.0
+            var ringSq = 0.0
+            var ringCount = 0
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    val idx = y * w + x
+                    if (!mask[idx] && (mask[idx - 1] || mask[idx + 1] || mask[idx - w] || mask[idx + w])) {
+                        val lum = 0.299 * Color.red(pixels[idx]) + 0.587 * Color.green(pixels[idx]) + 0.114 * Color.blue(pixels[idx])
+                        ringSum += lum
+                        ringSq += lum * lum
+                        ringCount++
+                    }
+                }
+            }
+            val ringStdDev = if (ringCount > 4) {
+                val mean = ringSum / ringCount
+                sqrt((ringSq / ringCount - mean * mean).coerceAtLeast(0.0)).toFloat().coerceIn(0f, 10f) * 0.28f
+            } else 0f
+
             val known = BooleanArray(w * h) { !mask[it] }
             val rArr = FloatArray(w * h) { Color.red(pixels[it]).toFloat() }
             val gArr = FloatArray(w * h) { Color.green(pixels[it]).toFloat() }
             val bArr = FloatArray(w * h) { Color.blue(pixels[it]).toFloat() }
 
-            // Phase 1: Onion-peel inward propagation from known perimeter
+            // Phase 1: Onion-peel inward propagation weighted by proximity
             var remaining = maskedCount
             val nextKnown = known.copyOf()
             var guard = 0
@@ -126,11 +141,11 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
                 remaining -= filledThisPass
             }
 
-            // Phase 2: Harmonic relaxation sweeps inside masked area to eliminate seams
+            // Phase 2: 16-pass harmonic Laplacian relaxation inside mask
             val rTmp = rArr.copyOf()
             val gTmp = gArr.copyOf()
             val bTmp = bArr.copyOf()
-            repeat(12) {
+            repeat(16) {
                 for (y in 1 until h - 1) {
                     for (x in 1 until w - 1) {
                         val idx = y * w + x
@@ -145,14 +160,16 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
                 System.arraycopy(bTmp, 0, bArr, 0, bArr.size)
             }
 
+            val rng = Random(42)
             val outPixels = IntArray(w * h)
             for (i in outPixels.indices) {
                 if (mask[i]) {
+                    val grain = if (ringStdDev > 0.5f) (rng.nextFloat() - 0.5f) * 2f * ringStdDev else 0f
                     outPixels[i] = Color.argb(
                         255,
-                        rArr[i].toInt().coerceIn(0, 255),
-                        gArr[i].toInt().coerceIn(0, 255),
-                        bArr[i].toInt().coerceIn(0, 255),
+                        (rArr[i] + grain).toInt().coerceIn(0, 255),
+                        (gArr[i] + grain).toInt().coerceIn(0, 255),
+                        (bArr[i] + grain).toInt().coerceIn(0, 255),
                     )
                 } else {
                     outPixels[i] = pixels[i]

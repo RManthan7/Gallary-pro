@@ -36,7 +36,7 @@ class OnDeviceBackgroundRemover(private val context: Context) : BackgroundRemove
                     put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                     put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/AMOLED Gallery")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Gallary")
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
                 }

@@ -51,6 +51,7 @@ import com.amoled.gallery.ui.components.MultiSelectActionBar
 import com.amoled.gallery.ui.components.VaultPinDialog
 import com.amoled.gallery.ui.editor.EditorScreen
 import com.amoled.gallery.ui.screens.AlbumsScreen
+import com.amoled.gallery.ui.screens.CleanerScreen
 import com.amoled.gallery.ui.screens.CollectionDetailScreen
 import com.amoled.gallery.ui.screens.MediaViewerScreen
 import com.amoled.gallery.ui.screens.MemoriesScreen
@@ -114,7 +115,6 @@ private fun GalleryRoot(
         }
     }
 
-    // Intercept system/gesture Back globally so app never exits abruptly
     BackHandler(enabled = true) {
         handleBackAction()
     }
@@ -229,12 +229,27 @@ private fun GalleryRoot(
                     )
                 }
 
+                is GalleryDestination.Cleaner -> {
+                    CleanerScreen(
+                        report = state.cleanerReport,
+                        progress = state.cleanerProgress,
+                        onBack = ::handleBackAction,
+                        onScan = vm::scanCleanerNow,
+                        onCancelScan = vm::cancelCleanerScan,
+                        onPreviewItem = { item, group -> vm.openViewer(item, group) },
+                        onMoveToTrash = vm::moveUrisToTrash,
+                    )
+                }
+
                 is GalleryDestination.Settings -> {
                     SettingsScreen(
                         settings = state.settings,
                         cacheSizeLabel = state.cacheSizeLabel,
                         faceClusterCount = state.faceClusters.size,
                         faceScanProgress = state.faceScanProgress,
+                        ocrIndexedCount = state.ocrIndexedCount,
+                        ocrProgress = state.ocrProgress,
+                        cleanerFlaggedCount = state.cleanerReport.totalFlaggedCount,
                         onBack = ::handleBackAction,
                         onGooglePhotosBackupChange = vm::setGooglePhotosBackup,
                         onOnThisDayChange = vm::setOnThisDay,
@@ -248,6 +263,9 @@ private fun GalleryRoot(
                         onAutoGroupFacesP2Change = vm::setAutoGroupFacesP2,
                         onScanFacesNow = vm::scanFacesNow,
                         onClearFaceIndex = vm::clearFaceClusters,
+                        onScanOcrNow = vm::scanOcrNow,
+                        onClearOcrIndex = vm::clearOcrIndex,
+                        onOpenCleaner = vm::openCleaner,
                         onGridColumnsChange = vm::setGridColumns,
                         onDefaultStartupTabChange = vm::setDefaultStartupTab,
                         onCacheLimitChange = vm::setCacheLimitGb,
@@ -256,7 +274,7 @@ private fun GalleryRoot(
                 }
 
                 is GalleryDestination.CollectionDetail -> {
-                    val detailItems = remember(dest, state.allMedia, state.settings, state.faceClusters) {
+                    val detailItems = remember(dest, state.allMedia, state.settings, state.faceClusters, state.ocrIndexedCount) {
                         vm.itemsForDetail(dest)
                     }
                     CollectionDetailScreen(
@@ -277,7 +295,7 @@ private fun GalleryRoot(
                     Column(modifier = Modifier.fillMaxSize()) {
                         GalleryShellHeader(
                             title = when (state.activeTab) {
-                                StartupTab.PHOTOS -> "Gallery"
+                                StartupTab.PHOTOS -> "Gallary"
                                 StartupTab.ALBUMS -> "Albums"
                                 StartupTab.MEMORIES -> "Memories"
                             },
@@ -288,6 +306,9 @@ private fun GalleryRoot(
                             onSearchQueryChange = vm::updateSearchQuery,
                             onToggleSelectMode = vm::toggleSelectMode,
                             onOpenSettings = vm::openSettings,
+                            ocrIndexedCount = state.ocrIndexedCount,
+                            ocrScanning = state.ocrProgress.isRunning,
+                            onScanOcr = vm::scanOcrNow,
                         )
 
                         when (state.activeTab) {
@@ -315,10 +336,16 @@ private fun GalleryRoot(
                             StartupTab.MEMORIES -> MemoriesScreen(
                                 state = state,
                                 onOpenSmartCollection = vm::openSmartCollection,
+                                onOpenSmartTag = vm::openSmartTag,
                                 onOpenCustomCollection = vm::openCustomCollection,
                                 onOpenFaceCluster = vm::openFaceCluster,
+                                onOpenCleaner = vm::openCleaner,
+                                onScanOcr = vm::scanOcrNow,
                                 onScanFaces = vm::scanFacesNow,
                                 onRenameFaceCluster = vm::renameFaceCluster,
+                                onMergeFaceClusters = vm::mergeFaceClusters,
+                                onSetFaceClusterHidden = vm::setFaceClusterHidden,
+                                onToggleShowHiddenPeople = vm::toggleShowHiddenPeople,
                                 onAddCustomCollection = vm::addCustomCollection,
                                 onRemoveCustomCollection = vm::removeCustomCollection,
                                 onNotify = vm::emitMessage,

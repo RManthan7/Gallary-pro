@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.StartupTab
 import com.amoled.gallery.phase2.FaceScanProgress
+import com.amoled.gallery.phase2.OcrScanProgress
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
@@ -43,6 +44,9 @@ fun SettingsScreen(
     cacheSizeLabel: String,
     faceClusterCount: Int,
     faceScanProgress: FaceScanProgress,
+    ocrIndexedCount: Int,
+    ocrProgress: OcrScanProgress,
+    cleanerFlaggedCount: Int,
     onBack: () -> Unit,
     onGooglePhotosBackupChange: (Boolean) -> Unit,
     onOnThisDayChange: (Boolean) -> Unit,
@@ -53,6 +57,9 @@ fun SettingsScreen(
     onAutoGroupFacesP2Change: (Boolean) -> Unit,
     onScanFacesNow: () -> Unit,
     onClearFaceIndex: () -> Unit,
+    onScanOcrNow: () -> Unit,
+    onClearOcrIndex: () -> Unit,
+    onOpenCleaner: () -> Unit,
     onGridColumnsChange: (Int) -> Unit,
     onDefaultStartupTabChange: (StartupTab) -> Unit,
     onCacheLimitChange: (Float) -> Unit,
@@ -64,9 +71,8 @@ fun SettingsScreen(
             .fillMaxSize()
             .background(AmoledPalette.Surface),
         contentPadding = PaddingValues(AmoledSpacing.PageMargin),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Header
         item {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -94,7 +100,7 @@ fun SettingsScreen(
             }
         }
 
-        // Main Preferences Card
+        // Main Preferences
         item {
             Column(
                 modifier = Modifier
@@ -102,7 +108,7 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(AmoledRadius.Md))
                     .background(AmoledPalette.SurfaceContainer)
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 ToggleSettingRow(
                     title = "Google Photos backup",
@@ -163,14 +169,27 @@ fun SettingsScreen(
                     checked = settings.convertHeifToJpeg,
                     onCheckedChange = onConvertHeifChange,
                 )
-                HorizontalDivider(color = AmoledPalette.OutlineVariant)
+            }
+        }
+
+        // On-Device AI & Cleaner Controls
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(AmoledRadius.Md))
+                    .background(AmoledPalette.SurfaceContainer)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("On-Device AI", style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
 
                 ToggleSettingRow(
-                    title = "Auto-group Faces & HD (P2)",
+                    title = "Auto-group Faces & HD",
                     subtitle = if (faceScanProgress.isRunning) {
                         "Indexing ${faceScanProgress.processedCount}/${faceScanProgress.totalCount} (${faceScanProgress.engineLabel})"
                     } else {
-                        "$faceClusterCount people grouped locally (ML Kit + offline fallback)"
+                        "$faceClusterCount people grouped locally"
                     },
                     checked = settings.autoGroupFacesAndHdP2,
                     onCheckedChange = onAutoGroupFacesP2Change,
@@ -179,40 +198,65 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(CircleShape)
-                            .background(AmoledPalette.PrimaryContainer)
-                            .clickable(enabled = !faceScanProgress.isRunning, onClick = onScanFacesNow)
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
+                    ActionPill(
+                        label = if (faceScanProgress.isRunning) "Scanning..." else "Scan Faces",
+                        enabled = !faceScanProgress.isRunning,
+                        onClick = onScanFacesNow,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SecondaryPill("Reset", onClick = onClearFaceIndex)
+                }
+
+                HorizontalDivider(color = AmoledPalette.OutlineVariant)
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Smart Search / OCR", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                    Text(
+                        text = if (ocrProgress.isRunning) {
+                            "Reading text ${ocrProgress.processedCount}/${ocrProgress.totalCount}..."
+                        } else {
+                            "$ocrIndexedCount photos indexed for text search & Smart Tags"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = if (faceScanProgress.isRunning) "Scanning..." else "Scan Faces Now",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AmoledPalette.OnPrimaryContainer,
+                        ActionPill(
+                            label = if (ocrProgress.isRunning) "Indexing..." else "Index OCR Text",
+                            enabled = !ocrProgress.isRunning,
+                            onClick = onScanOcrNow,
+                            modifier = Modifier.weight(1f),
                         )
+                        SecondaryPill("Clear", onClick = onClearOcrIndex)
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
-                            .clickable(onClick = onClearFaceIndex)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Reset",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = AmoledPalette.OnSurfaceVariant,
-                        )
-                    }
+                }
+
+                HorizontalDivider(color = AmoledPalette.OutlineVariant)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AmoledRadius.Sm))
+                        .background(AmoledPalette.SurfaceContainerHigh)
+                        .clickable(onClick = onOpenCleaner)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Duplicate & Blurry Cleaner", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                    Text(
+                        text = if (cleanerFlaggedCount > 0) "$cleanerFlaggedCount flagged" else "Open",
+                        style = MonoSmTextStyle,
+                        color = AmoledPalette.Primary,
+                    )
                 }
             }
         }
 
-        // Display & Startup Customization
+        // Display & Startup
         item {
             Column(
                 modifier = Modifier
@@ -220,7 +264,7 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(AmoledRadius.Md))
                     .background(AmoledPalette.SurfaceContainer)
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("Display & Startup", style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
 
@@ -266,7 +310,7 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(AmoledRadius.Md))
                     .background(AmoledPalette.SurfaceContainer)
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -311,6 +355,47 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ActionPill(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(AmoledPalette.PrimaryContainer)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = AmoledPalette.OnPrimaryContainer,
+        )
+    }
+}
+
+@Composable
+private fun SecondaryPill(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = AmoledPalette.OnSurfaceVariant,
+        )
     }
 }
 

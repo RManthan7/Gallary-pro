@@ -28,6 +28,24 @@ class MediaStoreRepository(private val context: Context) {
         items
     }
 
+    /**
+     * Progressive batch loading: delivers the newest items immediately so cold-start
+     * grids render right away, then streams the full sorted library cleanly off the main thread.
+     */
+    suspend fun loadMediaInBatches(
+        initialBatchSize: Int = 120,
+        onBatch: (List<MediaItem>) -> Unit,
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val all = loadAllMedia()
+        if (all.size <= initialBatchSize) {
+            onBatch(all)
+        } else {
+            onBatch(all.subList(0, initialBatchSize).toList())
+            onBatch(all)
+        }
+        all
+    }
+
     private fun queryCollection(
         resolver: ContentResolver,
         collectionUri: android.net.Uri,

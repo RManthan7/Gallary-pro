@@ -80,6 +80,9 @@ fun GalleryShellHeader(
     onSearchQueryChange: (String) -> Unit,
     onToggleSelectMode: () -> Unit,
     onOpenSettings: () -> Unit,
+    ocrIndexedCount: Int = 0,
+    ocrScanning: Boolean = false,
+    onScanOcr: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -88,9 +91,9 @@ fun GalleryShellHeader(
             .background(AmoledPalette.Surface)
             .padding(
                 horizontal = AmoledSpacing.PageMargin,
-                vertical = AmoledSpacing.GutterSm,
+                vertical = 6.dp,
             ),
-        verticalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterSm),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -104,7 +107,7 @@ fun GalleryShellHeader(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterSm)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 HeaderCircleButton(
                     icon = Icons.Outlined.Search,
                     contentDescription = "Search gallery",
@@ -132,8 +135,8 @@ fun GalleryShellHeader(
                     .fillMaxWidth()
                     .clip(CircleShape)
                     .background(AmoledPalette.SurfaceContainerHigh)
-                    .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.35f), CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -146,9 +149,11 @@ fun GalleryShellHeader(
                 Box(modifier = Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "Search photos, folders, RAW, 4K...",
+                            text = "Search photos, text in screenshots, 4K...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = AmoledPalette.OnSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     BasicTextField(
@@ -158,6 +163,18 @@ fun GalleryShellHeader(
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = AmoledPalette.OnSurface),
                         cursorBrush = SolidColor(AmoledPalette.Primary),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (onScanOcr != null) {
+                    Text(
+                        text = if (ocrScanning) "OCR..." else if (ocrIndexedCount > 0) "OCR $ocrIndexedCount" else "Scan OCR",
+                        style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                        color = AmoledPalette.Primary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(AmoledPalette.PrimaryContainer)
+                            .clickable(enabled = !ocrScanning, onClick = onScanOcr)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
                 Icon(
@@ -310,6 +327,18 @@ fun MediaGridTile(
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val imageRequest = remember(item.uriString, item.dateModifiedSec, item.isVideo) {
+        coil.request.ImageRequest.Builder(context)
+            .data(item.uri)
+            .size(320)
+            .precision(coil.size.Precision.INEXACT)
+            .allowRgb565(!item.isVideo)
+            .memoryCacheKey("${item.uriString}_${item.dateModifiedSec}_thumb")
+            .diskCacheKey("${item.uriString}_${item.dateModifiedSec}_thumb")
+            .crossfade(false)
+            .build()
+    }
     Box(
         modifier = modifier
             .aspectRatio(1f)
@@ -325,7 +354,7 @@ fun MediaGridTile(
             ),
     ) {
         AsyncImage(
-            model = item.uri,
+            model = imageRequest,
             contentDescription = item.displayName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),

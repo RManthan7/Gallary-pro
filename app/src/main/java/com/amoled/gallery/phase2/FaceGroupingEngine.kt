@@ -11,6 +11,7 @@ data class FaceCluster(
     val itemUris: List<Uri>,
     val cropPath: String? = null,
     val sampleVector: FloatArray = FloatArray(0),
+    val isHidden: Boolean = false,
 ) {
     val displayName: String
         get() = label?.takeIf { it.isNotBlank() } ?: "Person ${id.takeLast(3).uppercase()}"
@@ -23,6 +24,7 @@ data class FaceCluster(
             coverUri == other.coverUri &&
             itemUris == other.itemUris &&
             cropPath == other.cropPath &&
+            isHidden == other.isHidden &&
             sampleVector.contentEquals(other.sampleVector)
     }
 
@@ -32,6 +34,7 @@ data class FaceCluster(
         result = 31 * result + (coverUri?.hashCode() ?: 0)
         result = 31 * result + itemUris.hashCode()
         result = 31 * result + (cropPath?.hashCode() ?: 0)
+        result = 31 * result + isHidden.hashCode()
         result = 31 * result + sampleVector.contentHashCode()
         return result
     }
@@ -54,6 +57,7 @@ interface FaceGroupingEngine {
     suspend fun scanLibrary(mediaUris: List<Uri>): Phase2Result<List<FaceCluster>>
     suspend fun renameCluster(clusterId: String, newName: String): Phase2Result<Unit>
     suspend fun mergeClusters(sourceId: String, targetId: String): Phase2Result<FaceCluster>
+    suspend fun setClusterHidden(clusterId: String, hidden: Boolean): Phase2Result<Unit> = Phase2Result.Success(Unit)
     suspend fun clearClusters(): Phase2Result<Unit> = Phase2Result.Success(Unit)
 }
 

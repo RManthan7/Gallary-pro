@@ -18,6 +18,26 @@ object CacheManager {
         directorySize(context.cacheDir)
     }
 
+    /**
+     * Evicts oldest cached files until cacheDir fits strictly inside maxBytes.
+     * Protects low/mid-RAM devices from runaway disk growth.
+     */
+    suspend fun enforceLimit(context: Context, maxBytes: Long): Long = withContext(Dispatchers.IO) {
+        val files = collectFiles(context.cacheDir)
+        var total = files.sumOf { it.length() }
+        if (total <= maxBytes) return@withContext total
+
+        val sortedOldestFirst = files.sortedBy { it.lastModified() }
+        for (file in sortedOldestFirst) {
+            if (total <= maxBytes) break
+            val size = file.length()
+            if (file.delete()) {
+                total -= size
+            }
+        }
+        total.coerceAtLeast(0L)
+    }
+
     fun formatBytes(bytes: Long): String {
         val mb = bytes / (1024.0 * 1024.0)
         return if (mb >= 1024.0) {
@@ -25,6 +45,15 @@ object CacheManager {
         } else {
             String.format(Locale.US, "%.1f MB", mb)
         }
+    }
+
+    private fun collectFiles(dir: File?): List<File> {
+        if (dir == null || !dir.exists()) return emptyList()
+        val out = ArrayList<File>()
+        dir.walkBottomUp().forEach { f ->
+            if (f.isFile) out.add(f)
+        }
+        return out
     }
 
     private fun directorySize(dir: File?): Long {
