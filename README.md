@@ -68,11 +68,11 @@ amoled-gallery/
 ## Mobile Back Navigation Stack
 
 Android system/gesture Back never exits abruptly:
-1. Closes any open modal/dialog first.
+1. Closes any open modal/dialog first (PIN dialog, Media Info, Discard confirmation).
 2. Closes inline **Search** bar if open.
 3. Exits **Multi-select** mode if active.
-4. From **Editor**: prompts **"Discard unsaved edits?"** if dirty, then returns to the exact previous screen.
-5. From **Settings** or **Collection Detail**: returns to the exact screen/tab that opened it.
+4. From **Editor**: prompts **"Discard unsaved edits?"** if dirty, then returns to **Viewer** (or the screen that opened it).
+5. From **Viewer** / **Settings** / **Collection Detail**: returns to the exact previous grid/tab that opened it.
 6. From **Albums** / **Memories**: switches to **Photos** tab.
 7. From root **Photos**: requires double-back within 2s (`"Press back again to exit"`).
 

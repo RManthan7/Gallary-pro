@@ -35,6 +35,11 @@ import kotlinx.coroutines.launch
 
 sealed interface GalleryDestination {
     data object Shell : GalleryDestination
+    data class Viewer(
+        val initialItemUri: String,
+        val currentItemUri: String = initialItemUri,
+        val itemUris: List<String> = listOf(initialItemUri),
+    ) : GalleryDestination
     data class Editor(val item: MediaItem) : GalleryDestination
     data object Settings : GalleryDestination
     data class CollectionDetail(
@@ -286,6 +291,31 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         pushDestination(GalleryDestination.Editor(item))
     }
 
+    fun openViewer(item: MediaItem, contextItems: List<MediaItem>) {
+        val uris = if (contextItems.isNotEmpty()) {
+            contextItems.map { it.uriString }
+        } else {
+            listOf(item.uriString)
+        }
+        pushDestination(
+            GalleryDestination.Viewer(
+                initialItemUri = item.uriString,
+                currentItemUri = item.uriString,
+                itemUris = uris,
+            )
+        )
+    }
+
+    fun updateViewerCurrentItem(item: MediaItem) {
+        val current = _destination.value
+        if (current is GalleryDestination.Viewer && current.currentItemUri != item.uriString) {
+            _destination.value = current.copy(
+                initialItemUri = item.uriString,
+                currentItemUri = item.uriString,
+            )
+        }
+    }
+
     fun openAlbumDetail(album: AlbumFolder) {
         pushDestination(
             GalleryDestination.CollectionDetail(
@@ -338,9 +368,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     /**
      * Exact system/gesture Back priority stack:
      * 1. In Editor with unsaved edits -> confirm discard
-     * 2. In Editor / Settings -> return to previous screen in backStack
-     * 3. In CollectionDetail -> close Search, exit Multi-select, else pop backStack
-     * 4. On Shell -> close Search, exit Multi-select, switch Albums/Memories -> Photos,
+     * 2. In Editor -> return to Viewer (or previous screen in backStack)
+     * 3. In Viewer / Settings -> return to previous screen/tab in backStack
+     * 4. In CollectionDetail -> close Search, exit Multi-select, else pop backStack
+     * 5. On Shell -> close Search, exit Multi-select, switch Albums/Memories -> Photos,
      *    or request double-back exit confirmation when already on root Photos tab.
      */
     fun handleSystemBack(hasEditorUnsavedChanges: Boolean): BackOutcome {
@@ -354,6 +385,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            is GalleryDestination.Viewer,
             is GalleryDestination.Settings -> {
                 navigateBack()
                 BackOutcome.Handled
@@ -421,11 +453,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (!next) _selectedUris.value = emptySet()
     }
 
-    fun onTileTapped(item: MediaItem) {
+    fun onTileTapped(item: MediaItem, contextItems: List<MediaItem> = uiState.value.filteredPhotos) {
         if (_selectMode.value) {
             toggleItemSelection(item)
         } else {
-            openEditor(item)
+            openViewer(item, contextItems)
         }
     }
 
@@ -479,6 +511,33 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             clearSelection()
             emitMessage("Moved ${uris.size} item(s) to Trash")
         }
+    }
+
+    fun moveItemToTrashFromViewer(item: MediaItem) {
+        viewModelScope.launch {
+            settingsRepo.moveItemsToTrash(listOf(item.uriString))
+            val current = _destination.value
+            if (current is GalleryDestination.Viewer) {
+                val remaining = current.itemUris.filterNot { it == item.uriString }
+                if (remaining.isEmpty()) {
+                    navigateBack()
+                } else {
+                    val oldIdx = current.itemUris.indexOf(item.uriString).coerceAtLeast(0)
+                    val nextUri = remaining[oldIdx.coerceAtMost(remaining.lastIndex)]
+                    _destination.value = current.copy(
+                        initialItemUri = nextUri,
+                        currentItemUri = nextUri,
+                        itemUris = remaining,
+                    )
+                }
+            }
+            emitMessage("Moved to Trash")
+        }
+    }
+
+    fun itemsForViewer(viewer: GalleryDestination.Viewer): List<MediaItem> {
+        val lookup = _allMedia.value.associateBy { it.uriString }
+        return viewer.itemUris.mapNotNull { lookup[it] }
     }
 
     fun restoreFromTrash(uris: Collection<String>) {

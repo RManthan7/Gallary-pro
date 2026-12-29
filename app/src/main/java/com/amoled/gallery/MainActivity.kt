@@ -52,6 +52,7 @@ import com.amoled.gallery.ui.components.VaultPinDialog
 import com.amoled.gallery.ui.editor.EditorScreen
 import com.amoled.gallery.ui.screens.AlbumsScreen
 import com.amoled.gallery.ui.screens.CollectionDetailScreen
+import com.amoled.gallery.ui.screens.MediaViewerScreen
 import com.amoled.gallery.ui.screens.MemoriesScreen
 import com.amoled.gallery.ui.screens.PhotosScreen
 import com.amoled.gallery.ui.screens.SettingsScreen
@@ -197,6 +198,21 @@ private fun GalleryRoot(
                 .navigationBarsPadding(),
         ) {
             when (val dest = state.destination) {
+                is GalleryDestination.Viewer -> {
+                    val viewerItems = remember(dest.itemUris, state.allMedia) {
+                        vm.itemsForViewer(dest)
+                    }
+                    MediaViewerScreen(
+                        items = viewerItems,
+                        initialItemUri = dest.currentItemUri,
+                        onBack = ::handleBackAction,
+                        onEdit = { item -> vm.openEditor(item) },
+                        onShare = { item -> vm.shareItems(listOf(item)) },
+                        onDelete = { item -> vm.moveItemToTrashFromViewer(item) },
+                        onCurrentItemChanged = vm::updateViewerCurrentItem,
+                    )
+                }
+
                 is GalleryDestination.Editor -> {
                     EditorScreen(
                         item = dest.item,
@@ -250,7 +266,7 @@ private fun GalleryRoot(
                         selectedUris = state.selectedUris,
                         selectMode = state.selectMode,
                         onBack = ::handleBackAction,
-                        onTapItem = vm::onTileTapped,
+                        onTapItem = { item -> vm.onTileTapped(item, detailItems) },
                         onLongPressItem = vm::onTileLongPressed,
                         onRestoreAll = { vm.restoreFromTrash(detailItems.map { it.uriString }) },
                         onEmptyTrash = vm::emptyTrash,
@@ -279,7 +295,7 @@ private fun GalleryRoot(
                                 state = state,
                                 onSelectFilter = vm::setFilter,
                                 onRequestPermission = { permissionLauncher.launch(requiredPermissions) },
-                                onTapItem = vm::onTileTapped,
+                                onTapItem = { item -> vm.onTileTapped(item, state.filteredPhotos) },
                                 onLongPressItem = vm::onTileLongPressed,
                                 modifier = Modifier.weight(1f),
                             )
