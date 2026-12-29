@@ -11,12 +11,14 @@ import coil.memory.MemoryCache
 import com.amoled.gallery.data.MediaStoreRepository
 import com.amoled.gallery.data.SettingsRepository
 import com.amoled.gallery.phase2.Phase2Registry
+import com.amoled.gallery.util.MediaThumbnailFetcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 /**
  * Lightweight Application subclass for Gallary.
- * Caps Coil thumbnail memory and bounds decode concurrency to eliminate OOMs and ANRs on large galleries.
+ * Caps Coil thumbnail memory, uses OS loadThumbnail cache, and bounds decode concurrency
+ * to eliminate OOMs, blank video thumbnails, and ANRs on large galleries.
  */
 class GalleryApp : Application(), ImageLoaderFactory {
 
@@ -35,9 +37,10 @@ class GalleryApp : Application(), ImageLoaderFactory {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun newImageLoader(): ImageLoader {
-        val boundedDecode = Dispatchers.IO.limitedParallelism(2)
+        val boundedDecode = Dispatchers.IO.limitedParallelism(3)
         return ImageLoader.Builder(this)
             .components {
+                add(MediaThumbnailFetcher.Factory(this@GalleryApp))
                 add(VideoFrameDecoder.Factory())
             }
             .fetcherDispatcher(boundedDecode)
@@ -45,7 +48,7 @@ class GalleryApp : Application(), ImageLoaderFactory {
             .transformationDispatcher(boundedDecode)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.16) // Extra headroom for on-device AI/Editor bitmaps
+                    .maxSizePercent(0.18) // Smooth grid reuse while leaving headroom for AI/Editor bitmaps
                     .strongReferencesEnabled(true)
                     .build()
             }
@@ -55,8 +58,8 @@ class GalleryApp : Application(), ImageLoaderFactory {
                     .maxSizeBytes(512L * 1024L * 1024L)
                     .build()
             }
-            .allowRgb565(true)
-            .crossfade(90)
+            .allowRgb565(false)
+            .crossfade(false)
             .respectCacheHeaders(false)
             .build()
     }

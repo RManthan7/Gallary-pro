@@ -77,9 +77,11 @@ class OcrSearchEngine(private val context: Context) {
 
                 _progress.value = OcrScanProgress(0, pending.size, isRunning = true, indexedCount = existing.size)
                 var withText = 0
+                com.amoled.gallery.util.DevicePerfGuard.lowerThreadPriority()
 
                 for ((i, uri) in pending.withIndex()) {
                     coroutineContext.ensureActive()
+                    com.amoled.gallery.util.DevicePerfGuard.awaitSmoothWindow(context)
                     val bitmap = decodeForOcr(uri, maxDimension = 1024)
                     val extracted = if (bitmap != null) {
                         val text = try {

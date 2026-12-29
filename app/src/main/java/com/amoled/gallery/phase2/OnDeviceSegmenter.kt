@@ -14,9 +14,11 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.ArrayDeque
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -32,12 +34,19 @@ enum class CutoutBackdrop(val label: String) {
     SUNSET_GRADIENT("Sunset"),
 }
 
+data class SegmentationOutput(
+    val bitmap: Bitmap,
+    val usedMlKit: Boolean,
+    val engineLabel: String,
+    val note: String? = null,
+)
+
 /**
- * Upgraded subject segmentation engine with continuous hair/edge alpha feathering:
- * 1. Requests ML Kit Subject Segmentation foreground confidence mask (0..1 float alpha)
- *    for much smoother hair/fur/clothing edges than a hard binary cutout.
- * 2. Falls back cleanly to a pure-Kotlin border-seeded flood-fill + center-saliency matte.
- * 3. Runs edge-aware alpha refinement, pinhole closing, speck cleanup, and fringe decontamination.
+ * Reliable on-device subject segmentation engine with continuous hair/edge alpha feathering:
+ * 1. Decodes bounded ARGB_8888 bitmap (never OOMs on 50MP+ photos).
+ * 2. Runs Play Services ML Kit Subject Segmentation with confidence mask validation.
+ * 3. If the optional ML Kit module is not yet downloaded or fails, runs an upgraded
+ *    4-zone border-color flood-fill + center-saliency fallback and reports the engine clearly.
  */
 object OnDeviceSegmenter {
 
@@ -53,37 +62,97 @@ object OnDeviceSegmenter {
         context: Context,
         imageUri: Uri,
         focusPoint: PointF? = null,
-    ): Bitmap = withContext(Dispatchers.IO) {
-        val decoded = HeifConverter.decodeBitmap(context, imageUri)
-            ?: throw IllegalStateException("Unable to decode photo")
-        val working = downscaleIfNeeded(decoded, maxSide = 1280)
-        if (working !== decoded) decoded.recycle()
+    ): Bitmap = segmentForegroundDetailed(context, imageUri, focusPoint).bitmap
 
-        val mlKitResult = try {
+    suspend fun segmentForegroundDetailed(
+        context: Context,
+        imageUri: Uri,
+        focusPoint: PointF? = null,
+    ): SegmentationOutput = withContext(Dispatchers.IO) {
+        val decoded = HeifConverter.decodeBoundedBitmap(context, imageUri, maxSide = 1280)
+            ?: throw IllegalStateException("Unable to decode photo")
+        val argb = if (decoded.config != Bitmap.Config.ARGB_8888) {
+            val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
+            decoded.recycle()
+            copy
+        } else decoded
+        val working = downscaleIfNeeded(argb, maxSide = 1280)
+        if (working !== argb) argb.recycle()
+        coroutineContext.ensureActive()
+
+        var mlKitFailureNote: String? = null
+        val mlKitBitmap: Bitmap? = try {
             val image = InputImage.fromBitmap(working, 0)
             val result = subjectSegmenter.process(image).await()
+            val expectedCount = working.width * working.height
             val mask = result.foregroundConfidenceMask
-            if (mask != null) {
-                applyConfidenceMask(working, mask)
-            } else {
-                result.foregroundBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+            val candidate = when {
+                mask != null && mask.capacity() >= expectedCount -> applyConfidenceMask(working, mask)
+                result.foregroundBitmap != null -> ensureArgbWithAlpha(result.foregroundBitmap!!)
+                else -> null
             }
-        } catch (_: Exception) {
+            if (candidate != null && hasMeaningfulTransparency(candidate)) {
+                candidate
+            } else {
+                candidate?.recycle()
+                mlKitFailureNote = "ML Kit returned empty mask — used local cutout"
+                null
+            }
+        } catch (e: Exception) {
+            mlKitFailureNote = when {
+                e.message?.contains("Waiting for the", ignoreCase = true) == true ->
+                    "ML Kit model downloading — used local cutout"
+                else -> "Used local cutout (${e.message?.take(48) ?: "ML unavailable"})"
+            }
             null
         }
 
-        if (mlKitResult != null) {
+        if (mlKitBitmap != null) {
             working.recycle()
-            val refined = refineMaskEdges(mlKitResult)
-            if (refined !== mlKitResult) mlKitResult.recycle()
-            return@withContext refined
+            val refined = refineMaskEdges(mlKitBitmap)
+            if (refined !== mlKitBitmap) mlKitBitmap.recycle()
+            return@withContext SegmentationOutput(
+                bitmap = refined,
+                usedMlKit = true,
+                engineLabel = "ML Kit Subject AI",
+            )
         }
 
-        val fallback = borderFloodFillCutout(working, focusPoint)
+        coroutineContext.ensureActive()
+        val fallback = multiZoneBorderCutout(working, focusPoint)
         working.recycle()
         val refined = refineMaskEdges(fallback)
         if (refined !== fallback) fallback.recycle()
-        refined
+        SegmentationOutput(
+            bitmap = refined,
+            usedMlKit = false,
+            engineLabel = "Local Saliency Cutout",
+            note = mlKitFailureNote,
+        )
+    }
+
+    private fun ensureArgbWithAlpha(bitmap: Bitmap): Bitmap {
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        copy.setHasAlpha(true)
+        return copy
+    }
+
+    private fun hasMeaningfulTransparency(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        val stepX = max(1, w / 32)
+        val stepY = max(1, h / 32)
+        var transparentCount = 0
+        var opaqueCount = 0
+        for (y in 0 until h step stepY) {
+            for (x in 0 until w step stepX) {
+                val a = Color.alpha(bitmap.getPixel(x, y))
+                if (a < 40) transparentCount++
+                else if (a > 200) opaqueCount++
+            }
+        }
+        val total = max(1, transparentCount + opaqueCount)
+        return transparentCount > total * 0.03f && opaqueCount > total * 0.03f
     }
 
     /**
@@ -136,28 +205,23 @@ object OnDeviceSegmenter {
         val h = source.height
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
-        maskBuffer.rewind()
+        maskBuffer.position(0)
 
         val out = IntArray(w * h)
         for (i in 0 until w * h) {
             val rawConf = if (maskBuffer.hasRemaining()) maskBuffer.get() else 0f
-            // Soft S-curve keeps crisp hair wisps while dropping noisy background haze
             val conf = when {
-                rawConf <= 0.14f -> 0f
-                rawConf >= 0.86f -> 1f
-                else -> ((rawConf - 0.14f) / 0.72f).pow(0.92f).coerceIn(0f, 1f)
+                rawConf <= 0.16f -> 0f
+                rawConf >= 0.84f -> 1f
+                else -> ((rawConf - 0.16f) / 0.68f).pow(0.90f).coerceIn(0f, 1f)
             }
             val a = (conf * 255f).toInt().coerceIn(0, 255)
             val px = pixels[i]
             out[i] = if (a == 0) Color.TRANSPARENT else Color.argb(a, Color.red(px), Color.green(px), Color.blue(px))
         }
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
     }
 
-    /**
-     * Multi-pass hair/edge alpha refinement: removes detached dust specks, closes 1px pinholes,
-     * applies edge-only 3x3 feathering, and suppresses semi-transparent background fringe spill.
-     */
     private fun refineMaskEdges(bitmap: Bitmap): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
@@ -198,7 +262,6 @@ object OnDeviceSegmenter {
                     (refinedAlpha[idx - 1] == 0) || (refinedAlpha[idx + 1] == 0) ||
                     (refinedAlpha[idx - w] == 0) || (refinedAlpha[idx + w] == 0)
                 if (isEdge && a > 0) {
-                    // Weighted Gaussian-like 3x3 feathering (center 4, axial 2, diag 1 -> /16)
                     val sum = refinedAlpha[idx] * 4 +
                         (refinedAlpha[idx - 1] + refinedAlpha[idx + 1] + refinedAlpha[idx - w] + refinedAlpha[idx + w]) * 2 +
                         refinedAlpha[idx - w - 1] + refinedAlpha[idx - w + 1] +
@@ -214,38 +277,55 @@ object OnDeviceSegmenter {
                 }
             }
         }
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
     }
 
-    private fun borderFloodFillCutout(source: Bitmap, focusPoint: PointF?): Bitmap {
+    /**
+     * Multi-zone border flood fill sampling 4 distinct border regions (top-left, top-right,
+     * bottom-left, bottom-right) so gradients and two-tone backgrounds are cleanly removed
+     * while protecting the central subject.
+     */
+    private fun multiZoneBorderCutout(source: Bitmap, focusPoint: PointF?): Bitmap {
         val w = source.width
         val h = source.height
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        var sumR = 0L; var sumG = 0L; var sumB = 0L; var borderCount = 0
-        val step = max(1, min(w, h) / 40)
-        for (x in 0 until w step step) {
-            val top = pixels[x]; val bot = pixels[(h - 1) * w + x]
-            sumR += Color.red(top) + Color.red(bot)
-            sumG += Color.green(top) + Color.green(bot)
-            sumB += Color.blue(top) + Color.blue(bot)
-            borderCount += 2
+        val zoneColors = ArrayList<IntArray>(4)
+        val patch = max(4, min(w, h) / 24)
+        fun sampleCorner(startX: Int, startY: Int): IntArray {
+            var r = 0L; var g = 0L; var b = 0L; var c = 0
+            for (y in startY until min(h, startY + patch)) {
+                for (x in startX until min(w, startX + patch)) {
+                    val px = pixels[y * w + x]
+                    r += Color.red(px); g += Color.green(px); b += Color.blue(px)
+                    c++
+                }
+            }
+            val n = max(1, c)
+            return intArrayOf((r / n).toInt(), (g / n).toInt(), (b / n).toInt())
         }
-        for (y in 0 until h step step) {
-            val left = pixels[y * w]; val right = pixels[y * w + (w - 1)]
-            sumR += Color.red(left) + Color.red(right)
-            sumG += Color.green(left) + Color.green(right)
-            sumB += Color.blue(left) + Color.blue(right)
-            borderCount += 2
+        zoneColors.add(sampleCorner(0, 0))
+        zoneColors.add(sampleCorner(max(0, w - patch), 0))
+        zoneColors.add(sampleCorner(0, max(0, h - patch)))
+        zoneColors.add(sampleCorner(max(0, w - patch), max(0, h - patch)))
+
+        fun minBgDistance(px: Int): Float {
+            val r = Color.red(px).toFloat()
+            val g = Color.green(px).toFloat()
+            val b = Color.blue(px).toFloat()
+            var best = Float.MAX_VALUE
+            for (bg in zoneColors) {
+                val dr = r - bg[0]; val dg = g - bg[1]; val db = b - bg[2]
+                val d = sqrt(dr * dr + dg * dg + db * db)
+                if (d < best) best = d
+            }
+            return best
         }
-        val bgR = (sumR / borderCount).toInt()
-        val bgG = (sumG / borderCount).toInt()
-        val bgB = (sumB / borderCount).toInt()
 
         val focusX = ((focusPoint?.x ?: 0.5f).coerceIn(0.15f, 0.85f) * w).toInt()
         val focusY = ((focusPoint?.y ?: 0.5f).coerceIn(0.15f, 0.85f) * h).toInt()
-        val protectRadius = min(w, h) * 0.16f
+        val protectRadius = min(w, h) * 0.17f
 
         val isBackground = BooleanArray(w * h)
         val visited = BooleanArray(w * h)
@@ -263,19 +343,15 @@ object OnDeviceSegmenter {
         for (x in 0 until w) { enqueue(x, 0); enqueue(x, h - 1) }
         for (y in 0 until h) { enqueue(0, y); enqueue(w - 1, y) }
 
-        val colorTolerance = 46f
+        val baseTolerance = 44f
         while (queue.isNotEmpty()) {
             val idx = queue.removeFirst()
             val x = idx % w; val y = idx / w
-            val px = pixels[idx]
-            val dr = (Color.red(px) - bgR).toFloat()
-            val dg = (Color.green(px) - bgG).toFloat()
-            val db = (Color.blue(px) - bgB).toFloat()
-            val dist = sqrt(dr * dr + dg * dg + db * db)
+            val dist = minBgDistance(pixels[idx])
 
             val fx = x - focusX; val fy = y - focusY
             val distFocus = sqrt((fx * fx + fy * fy).toFloat())
-            val effectiveTol = if (distFocus < protectRadius) colorTolerance * 0.52f else colorTolerance
+            val effectiveTol = if (distFocus < protectRadius) baseTolerance * 0.45f else baseTolerance
 
             if (dist <= effectiveTol) {
                 isBackground[idx] = true
@@ -285,21 +361,18 @@ object OnDeviceSegmenter {
 
         val out = IntArray(w * h)
         var fgCount = 0
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val idx = y * w + x
-                if (isBackground[idx]) {
-                    out[idx] = Color.TRANSPARENT
-                } else {
-                    val px = pixels[idx]
-                    out[idx] = Color.argb(255, Color.red(px), Color.green(px), Color.blue(px))
-                    fgCount++
-                }
+        for (i in 0 until w * h) {
+            if (isBackground[i]) {
+                out[i] = Color.TRANSPARENT
+            } else {
+                val px = pixels[i]
+                out[i] = Color.argb(255, Color.red(px), Color.green(px), Color.blue(px))
+                fgCount++
             }
         }
 
-        if (fgCount < (w * h * 0.04f)) {
-            val rx = w * 0.36f; val ry = h * 0.40f
+        if (fgCount < (w * h * 0.05f) || fgCount > (w * h * 0.96f)) {
+            val rx = w * 0.36f; val ry = h * 0.42f
             for (y in 0 until h) {
                 for (x in 0 until w) {
                     val idx = y * w + x
@@ -307,16 +380,16 @@ object OnDeviceSegmenter {
                     val d = sqrt(nx * nx + ny * ny)
                     val px = pixels[idx]
                     val alpha = when {
-                        d <= 0.86f -> 255
+                        d <= 0.84f -> 255
                         d >= 1.0f -> 0
-                        else -> ((1f - (d - 0.86f) / 0.14f) * 255f).toInt().coerceIn(0, 255)
+                        else -> ((1f - (d - 0.84f) / 0.16f) * 255f).toInt().coerceIn(0, 255)
                     }
                     out[idx] = Color.argb(alpha, Color.red(px), Color.green(px), Color.blue(px))
                 }
             }
         }
 
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
     }
 
     fun trimTransparentMargins(bitmap: Bitmap, paddingPx: Int = 14): Bitmap {
@@ -337,7 +410,7 @@ object OnDeviceSegmenter {
         val t = (minY - paddingPx).coerceAtLeast(0)
         val r = (maxX + paddingPx).coerceAtMost(w)
         val b = (maxY + paddingPx).coerceAtMost(h)
-        return Bitmap.createBitmap(bitmap, l, t, max(1, r - l), max(1, b - t))
+        return Bitmap.createBitmap(bitmap, l, t, max(1, r - l), max(1, b - t)).apply { setHasAlpha(true) }
     }
 
     fun downscaleIfNeeded(source: Bitmap, maxSide: Int): Bitmap {

@@ -76,6 +76,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -116,9 +117,11 @@ import com.amoled.gallery.phase2.ExtractedSticker
 import com.amoled.gallery.phase2.GeneratedPrompts
 import com.amoled.gallery.phase2.ImagePromptGenerator
 import com.amoled.gallery.phase2.InpaintingObjectEraser
+import com.amoled.gallery.phase2.OnDeviceBackgroundRemover
 import com.amoled.gallery.phase2.OnDeviceStickerExtractor
 import com.amoled.gallery.phase2.Phase2Registry
 import com.amoled.gallery.phase2.Phase2Result
+import com.amoled.gallery.phase2.SegmentationOutput
 import com.amoled.gallery.phase2.SketchRenderResult
 import com.amoled.gallery.phase2.SketchStyle
 import com.amoled.gallery.phase2.SketchToImageEngine
@@ -161,6 +164,11 @@ fun EditorScreen(
     }
     var activeAdjustParam by remember { mutableStateOf(AdjustParam.BRIGHTNESS) }
     var isComparingOriginal by remember { mutableStateOf(false) }
+    var loadedImageAspect by remember(item.uriString) {
+        mutableFloatStateOf(
+            if (item.width > 0 && item.height > 0) item.width.toFloat() / item.height.toFloat() else 0f
+        )
+    }
 
     val activeStrokePoints = remember { mutableStateListOf<Offset>() }
     val activeBlurPoints = remember { mutableStateListOf<Offset>() }
@@ -186,7 +194,7 @@ fun EditorScreen(
     var showTextDialog by remember { mutableStateOf(false) }
 
     var stickerPreview by remember { mutableStateOf<ExtractedSticker?>(null) }
-    var removeBgPreview by remember { mutableStateOf<Bitmap?>(null) }
+    var removeBgOutput by remember { mutableStateOf<SegmentationOutput?>(null) }
     var generatedPrompts by remember { mutableStateOf<GeneratedPrompts?>(null) }
     var promptVariationSeed by remember { mutableIntStateOf(0) }
     var docScanResult by remember { mutableStateOf<DocumentScanResult?>(null) }
@@ -210,17 +218,22 @@ fun EditorScreen(
         scope.launch {
             isProcessingAi = true
             processingLabel = "Analyzing lighting..."
-            val suggestion = AutoEnhanceAnalyzer.analyze(context, item.uri, workingBaseBitmap)
-            isProcessingAi = false
-            state = state.copy(
-                activeTool = EditorTool.ADJUST,
-                activePreset = AdjustPreset.ORIGINAL,
-                brightness = suggestion.brightness,
-                contrast = suggestion.contrast,
-                saturation = suggestion.saturation,
-                temperature = suggestion.temperature,
-            )
-            onNotify(suggestion.summary)
+            try {
+                val suggestion = AutoEnhanceAnalyzer.analyze(context, item.uri, workingBaseBitmap)
+                state = state.copy(
+                    activeTool = EditorTool.ADJUST,
+                    activePreset = AdjustPreset.ORIGINAL,
+                    brightness = suggestion.brightness,
+                    contrast = suggestion.contrast,
+                    saturation = suggestion.saturation,
+                    temperature = suggestion.temperature,
+                )
+                onNotify(suggestion.summary)
+            } catch (e: Exception) {
+                onNotify("Auto-Enhance failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
         }
     }
 
@@ -253,14 +266,19 @@ fun EditorScreen(
         scope.launch {
             isProcessingAi = true
             processingLabel = "Analyzing pixels & OCR..."
-            promptVariationSeed = seed
-            generatedPrompts = ImagePromptGenerator.generate(
-                context = context,
-                item = item,
-                cachedOcrText = ocrText,
-                variationSeed = seed,
-            )
-            isProcessingAi = false
+            try {
+                promptVariationSeed = seed
+                generatedPrompts = ImagePromptGenerator.generate(
+                    context = context,
+                    item = item,
+                    cachedOcrText = ocrText,
+                    variationSeed = seed,
+                )
+            } catch (e: Exception) {
+                onNotify("Prompt generator failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
         }
     }
 
@@ -284,12 +302,16 @@ fun EditorScreen(
         scope.launch {
             isProcessingAi = true
             processingLabel = "Extracting subject..."
-            val result = Phase2Registry.stickerExtractor.extractAtPoint(item.uri, point)
-            isProcessingAi = false
-            when (result) {
-                is Phase2Result.Success -> stickerPreview = result.value
-                is Phase2Result.Unavailable -> onNotify(result.reason)
-                is Phase2Result.NotImplemented -> onNotify(result.detail)
+            try {
+                when (val result = Phase2Registry.stickerExtractor.extractAtPoint(item.uri, point)) {
+                    is Phase2Result.Success -> stickerPreview = result.value
+                    is Phase2Result.Unavailable -> onNotify(result.reason)
+                    is Phase2Result.NotImplemented -> onNotify(result.detail)
+                }
+            } catch (e: Exception) {
+                onNotify("Sticker failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
             }
         }
     }
@@ -298,13 +320,26 @@ fun EditorScreen(
         if (item.isVideo || isProcessingAi) return
         scope.launch {
             isProcessingAi = true
-            processingLabel = "Refining confidence mask..."
-            val result = Phase2Registry.backgroundRemover.removeBackground(item.uri)
-            isProcessingAi = false
-            when (result) {
-                is Phase2Result.Success -> removeBgPreview = result.value
-                is Phase2Result.Unavailable -> onNotify(result.reason)
-                is Phase2Result.NotImplemented -> onNotify(result.detail)
+            processingLabel = "Segmenting subject..."
+            try {
+                val remover = Phase2Registry.backgroundRemover as? OnDeviceBackgroundRemover
+                if (remover != null) {
+                    when (val result = remover.removeBackgroundWithInfo(item.uri)) {
+                        is Phase2Result.Success -> removeBgOutput = result.value
+                        is Phase2Result.Unavailable -> onNotify(result.reason)
+                        is Phase2Result.NotImplemented -> onNotify(result.detail)
+                    }
+                } else {
+                    when (val result = Phase2Registry.backgroundRemover.removeBackground(item.uri)) {
+                        is Phase2Result.Success -> removeBgOutput = SegmentationOutput(result.value, false, "On-Device AI")
+                        is Phase2Result.Unavailable -> onNotify(result.reason)
+                        is Phase2Result.NotImplemented -> onNotify(result.detail)
+                    }
+                }
+            } catch (e: Exception) {
+                onNotify("Background removal failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
             }
         }
     }
@@ -488,7 +523,20 @@ fun EditorScreen(
             }
         }
 
-        // Unobstructed, clean, centered AMOLED preview canvas
+        // Unobstructed, clean, centered AMOLED preview canvas sized EXACTLY to the photo's aspect ratio
+        // so Erase / Privacy Blur / Draw / Crop coordinates map 1:1 to real bitmap pixels!
+        val rawBaseAspect = when {
+            workingBaseBitmap != null && workingBaseBitmap!!.height > 0 ->
+                workingBaseBitmap!!.width.toFloat() / workingBaseBitmap!!.height.toFloat()
+            loadedImageAspect > 0f -> loadedImageAspect
+            item.width > 0 && item.height > 0 -> item.width.toFloat() / item.height.toFloat()
+            else -> 1f
+        }.coerceIn(0.35f, 3.0f)
+
+        val canvasAspect = if (!isComparingOriginal && !item.isVideo && state.rotationDegrees % 180 != 0) {
+            (1f / rawBaseAspect).coerceIn(0.35f, 3.0f)
+        } else rawBaseAspect
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -498,8 +546,7 @@ fun EditorScreen(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(3f / 4f, matchHeightConstraintsFirst = true)
+                    .aspectRatio(canvasAspect, matchHeightConstraintsFirst = true)
                     .clip(RoundedCornerShape(AmoledRadius.Lg))
                     .background(Color(0xFF0A0A0A))
                     .border(
@@ -545,7 +592,7 @@ fun EditorScreen(
                         Image(
                             bitmap = baseOverride.asImageBitmap(),
                             contentDescription = item.displayName,
-                            contentScale = ContentScale.Fit,
+                            contentScale = ContentScale.FillBounds,
                             colorFilter = activeFilter,
                             modifier = imageModifier,
                         )
@@ -553,8 +600,14 @@ fun EditorScreen(
                         AsyncImage(
                             model = item.uri,
                             contentDescription = item.displayName,
-                            contentScale = ContentScale.Fit,
+                            contentScale = ContentScale.FillBounds,
                             colorFilter = activeFilter,
+                            onSuccess = { success ->
+                                val d = success.result.drawable
+                                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                                    loadedImageAspect = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                                }
+                            },
                             modifier = imageModifier,
                         )
                     }
@@ -1052,22 +1105,24 @@ fun EditorScreen(
         )
     }
 
-    removeBgPreview?.let { cutout ->
+    removeBgOutput?.let { output ->
         RemoveBgStudioDialog(
             originalUri = item.uri,
-            cutout = cutout,
-            onDismiss = { removeBgPreview = null },
+            cutout = output.bitmap,
+            engineLabel = output.engineLabel,
+            statusNote = output.note,
+            onDismiss = { removeBgOutput = null },
             onApplyToCanvas = { composited ->
                 bitmapUndoStack.add(workingBaseBitmap)
                 bitmapRedoStack.clear()
                 workingBaseBitmap = composited
-                removeBgPreview = null
-                onNotify("Cutout applied — hold image to compare")
+                removeBgOutput = null
+                onNotify("Cutout applied (${output.engineLabel}) — hold image to compare")
             },
             onSavePng = { composited ->
                 scope.launch {
                     val res = Phase2Registry.backgroundRemover.exportTransparentPng(composited, item.displayName)
-                    removeBgPreview = null
+                    removeBgOutput = null
                     when (res) {
                         is Phase2Result.Success -> onSaved(res.value)
                         is Phase2Result.Unavailable -> onNotify(res.reason)

@@ -18,10 +18,17 @@ class OnDeviceBackgroundRemover(private val context: Context) : BackgroundRemove
     override val isAvailable: Boolean = true
 
     override suspend fun removeBackground(imageUri: Uri): Phase2Result<Bitmap> =
+        when (val res = removeBackgroundWithInfo(imageUri)) {
+            is Phase2Result.Success -> Phase2Result.Success(res.value.bitmap)
+            is Phase2Result.Unavailable -> res
+            is Phase2Result.NotImplemented -> res
+        }
+
+    suspend fun removeBackgroundWithInfo(imageUri: Uri): Phase2Result<SegmentationOutput> =
         withContext(Dispatchers.IO) {
             try {
-                val cutout = OnDeviceSegmenter.segmentForeground(context, imageUri, focusPoint = null)
-                Phase2Result.Success(cutout)
+                val output = OnDeviceSegmenter.segmentForegroundDetailed(context, imageUri, focusPoint = null)
+                Phase2Result.Success(output)
             } catch (e: Exception) {
                 Phase2Result.Unavailable("Background removal failed: ${e.message ?: "Error"}")
             }

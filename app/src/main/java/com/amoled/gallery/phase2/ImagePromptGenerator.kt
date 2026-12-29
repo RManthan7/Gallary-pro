@@ -62,7 +62,7 @@ object ImagePromptGenerator {
         cachedOcrText: String = "",
         variationSeed: Int = 0,
     ): GeneratedPrompts = withContext(Dispatchers.IO) {
-        val raw = HeifConverter.decodeBitmap(context, item.uri)
+        val raw = HeifConverter.decodeBoundedBitmap(context, item.uri, maxSide = 1024)
         val sample = raw?.let { OnDeviceSegmenter.downscaleIfNeeded(it, maxSide = 220) }
 
         val stats = sample?.let { analyzePixels(it) } ?: defaultStats()

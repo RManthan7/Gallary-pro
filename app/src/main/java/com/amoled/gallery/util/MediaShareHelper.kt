@@ -37,17 +37,45 @@ object HeifConverter {
         target
     }
 
-    fun decodeBitmap(context: Context, uri: Uri): Bitmap? {
+    fun decodeBitmap(context: Context, uri: Uri): Bitmap? =
+        decodeBoundedBitmap(context, uri, maxSide = 2048)
+
+    fun decodeBoundedBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? {
+        val targetMax = maxSide.coerceAtLeast(128)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val source = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.isMutableRequired = true
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    val longest = maxOf(srcW, srcH)
+                    if (longest > targetMax && longest > 0) {
+                        val scale = targetMax.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            (srcW * scale).toInt().coerceAtLeast(1),
+                            (srcH * scale).toInt().coerceAtLeast(1),
+                        )
+                    }
                 }
             } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                }
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                var sample = 1
+                while (longest / (sample * 2) >= targetMax) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inMutable = true
+                }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
                 }
             }
         } catch (_: Exception) {

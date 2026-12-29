@@ -204,8 +204,10 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 var usedFallback = false
                 _progress.value = FaceScanProgress(0, pending.size, isRunning = true, engineLabel = "ML Kit Aligned")
 
+                com.amoled.gallery.util.DevicePerfGuard.lowerThreadPriority()
                 for ((index, uri) in pending.withIndex()) {
                     coroutineContext.ensureActive()
+                    com.amoled.gallery.util.DevicePerfGuard.awaitSmoothWindow(context)
                     val bitmap = decodeScaledBitmap(uri, maxDimension = 768)
                     if (bitmap != null) {
                         val (samples, fallbackUsed) = detectFaceSamples(bitmap)

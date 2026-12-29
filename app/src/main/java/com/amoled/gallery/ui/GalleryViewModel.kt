@@ -42,6 +42,7 @@ import com.amoled.gallery.util.CacheManager
 import com.amoled.gallery.util.MediaRenameHelper
 import com.amoled.gallery.util.SecureShareHelper
 import com.amoled.gallery.util.VaultSecurityHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,6 +52,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -135,6 +137,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     // Single-flight mutex so heavy AI scans (Face / OCR / Cleaner) never thrash RAM/CPU simultaneously
     private val aiScanMutex = Mutex()
+    private val derivedCache = DerivedMemoCache()
 
     private val _allMedia = MutableStateFlow<List<MediaItem>>(emptyList())
     private val _isLoading = MutableStateFlow(false)
@@ -235,55 +238,76 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val currentSettings = mediaSnap.settings
 
         val showHidden = currentSettings.showHiddenAlbums && interaction.hiddenUnlocked
-        val visibleMedia = allMedia.filter { item ->
-            !SmartCollectionsEngine.isTrashed(item, currentSettings) &&
-                (!currentSettings.hiddenAlbumIds.contains(item.bucketId) || showHidden)
-        }
-
-        val query = nav.searchFilters.query.trim().lowercase()
-        val filteredPhotos = visibleMedia.filter { item ->
-            (nav.filter == MediaFilter.ALL || item.isCameraItem) &&
-                SearchFilterEngine.matches(
-                    item = item,
-                    filters = nav.searchFilters,
-                    ocrLowerText = ai.ocrMap[item.uriString].orEmpty(),
-                )
-        }
-
-        val groupedAlbums = allMedia
-            .filterNot { SmartCollectionsEngine.isTrashed(it, currentSettings) }
-            .groupBy { it.bucketId }
-            .map { (bucketId, items) ->
-                val newest = items.maxByOrNull { maxOf(it.dateAddedSec, it.dateModifiedSec) }
-                val isHidden = currentSettings.hiddenAlbumIds.contains(bucketId)
-                AlbumFolder(
-                    bucketId = bucketId,
-                    name = newest?.bucketName ?: "Unsorted",
-                    itemCount = items.size,
-                    coverUri = newest?.uri,
-                    isPinned = currentSettings.pinnedAlbumIds.contains(bucketId),
-                    isInOthers = currentSettings.othersAlbumIds.contains(bucketId),
-                    isHidden = isHidden,
-                    latestDateSec = newest?.let { maxOf(it.dateAddedSec, it.dateModifiedSec) } ?: 0L,
-                )
-            }
-            .filter { album ->
-                query.isEmpty() || album.name.lowercase().contains(query)
-            }
-            .sortedByDescending { it.latestDateSec }
-
         val activeAlbumName = nav.searchFilters.bucketId?.let { id ->
             allMedia.firstOrNull { it.bucketId == id }?.bucketName
         }
 
-        val nonHiddenAlbums = groupedAlbums.filterNot { it.isHidden }
-        val hiddenAlbums = if (showHidden) groupedAlbums.filter { it.isHidden } else emptyList()
-        val classifiedAlbums = AlbumGroupingPolicy.classify(
-            nonHiddenAlbums = nonHiddenAlbums,
-            pinnedIds = currentSettings.pinnedAlbumIds,
-            explicitInOthersIds = currentSettings.othersAlbumIds,
-            explicitOutsideOthersIds = currentSettings.explicitOutsideOthersAlbumIds,
+        // Memoized derived computations so tapping tiles/selection/tabs never re-sorts or re-groups thousands of rows
+        val derivedKey = DerivedCacheKey(
+            mediaRef = allMedia,
+            settings = currentSettings,
+            filter = nav.filter,
+            searchFilters = nav.searchFilters,
+            showHidden = showHidden,
+            ocrSize = ai.ocrMap.size,
         )
+        val derived = derivedCache.getOrCompute(derivedKey) {
+            val visibleMedia = allMedia.filter { item ->
+                !SmartCollectionsEngine.isTrashed(item, currentSettings) &&
+                    (!currentSettings.hiddenAlbumIds.contains(item.bucketId) || showHidden)
+            }
+            val query = nav.searchFilters.query.trim().lowercase()
+            val filteredPhotos = visibleMedia.filter { item ->
+                (nav.filter == MediaFilter.ALL || item.isCameraItem) &&
+                    SearchFilterEngine.matches(
+                        item = item,
+                        filters = nav.searchFilters,
+                        ocrLowerText = ai.ocrMap[item.uriString].orEmpty(),
+                    )
+            }
+            val dateGroups = MediaStoreRepository.groupByDate(filteredPhotos)
+            val groupedAlbums = allMedia
+                .filterNot { SmartCollectionsEngine.isTrashed(it, currentSettings) }
+                .groupBy { it.bucketId }
+                .map { (bucketId, items) ->
+                    val newest = items.maxByOrNull { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+                    val isHidden = currentSettings.hiddenAlbumIds.contains(bucketId)
+                    AlbumFolder(
+                        bucketId = bucketId,
+                        name = newest?.bucketName ?: "Unsorted",
+                        itemCount = items.size,
+                        coverUri = newest?.uri,
+                        isPinned = currentSettings.pinnedAlbumIds.contains(bucketId),
+                        isInOthers = currentSettings.othersAlbumIds.contains(bucketId),
+                        isHidden = isHidden,
+                        latestDateSec = newest?.let { maxOf(it.dateAddedSec, it.dateModifiedSec) } ?: 0L,
+                    )
+                }
+                .filter { album -> query.isEmpty() || album.name.lowercase().contains(query) }
+                .sortedByDescending { it.latestDateSec }
+
+            val nonHiddenAlbums = groupedAlbums.filterNot { it.isHidden }
+            val hiddenAlbums = if (showHidden) groupedAlbums.filter { it.isHidden } else emptyList()
+            val classifiedAlbums = AlbumGroupingPolicy.classify(
+                nonHiddenAlbums = nonHiddenAlbums,
+                pinnedIds = currentSettings.pinnedAlbumIds,
+                explicitInOthersIds = currentSettings.othersAlbumIds,
+                explicitOutsideOthersIds = currentSettings.explicitOutsideOthersAlbumIds,
+            )
+
+            DerivedGalleryData(
+                filteredPhotos = filteredPhotos,
+                dateGroups = dateGroups,
+                pinnedAlbums = classifiedAlbums.pinned,
+                mainAlbums = classifiedAlbums.main,
+                othersAlbums = classifiedAlbums.others,
+                hiddenAlbums = hiddenAlbums,
+                smartCollections = SmartCollectionsEngine.summarizeAll(allMedia, currentSettings),
+                smartTags = SmartCollectionsEngine.summarizeSmartTags(allMedia, currentSettings, ai.ocrMap),
+                eventHighlights = EventHighlightsEngine.buildHighlights(allMedia, currentSettings),
+                onThisDayCount = SmartCollectionsEngine.onThisDayItems(allMedia, currentSettings).size,
+            )
+        }
 
         val visibleFaceClusters = if (ai.showHiddenPeople) ai.clusters else ai.clusters.filterNot { it.isHidden }
         val hiddenFaceCount = ai.clusters.count { it.isHidden }
@@ -305,16 +329,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             hiddenUnlockedThisSession = interaction.hiddenUnlocked,
             cacheSizeLabel = interaction.cacheSizeLabel,
             allMedia = allMedia,
-            filteredPhotos = filteredPhotos,
-            photoDateGroups = MediaStoreRepository.groupByDate(filteredPhotos),
-            pinnedAlbums = classifiedAlbums.pinned,
-            regularAlbums = classifiedAlbums.main,
-            othersAlbums = classifiedAlbums.others,
-            hiddenAlbums = hiddenAlbums,
-            smartCollections = SmartCollectionsEngine.summarizeAll(allMedia, currentSettings),
-            smartTags = SmartCollectionsEngine.summarizeSmartTags(allMedia, currentSettings, ai.ocrMap),
-            eventHighlights = EventHighlightsEngine.buildHighlights(allMedia, currentSettings),
-            onThisDayCount = SmartCollectionsEngine.onThisDayItems(allMedia, currentSettings).size,
+            filteredPhotos = derived.filteredPhotos,
+            photoDateGroups = derived.dateGroups,
+            pinnedAlbums = derived.pinnedAlbums,
+            regularAlbums = derived.mainAlbums,
+            othersAlbums = derived.othersAlbums,
+            hiddenAlbums = derived.hiddenAlbums,
+            smartCollections = derived.smartCollections,
+            smartTags = derived.smartTags,
+            eventHighlights = derived.eventHighlights,
+            onThisDayCount = derived.onThisDayCount,
             faceClusters = visibleFaceClusters,
             hiddenFaceCount = hiddenFaceCount,
             showHiddenPeople = ai.showHiddenPeople,
@@ -324,7 +348,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             cleanerReport = cleaner.first,
             cleanerProgress = cleaner.second,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GalleryUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GalleryUiState())
 
     init {
         viewModelScope.launch {
@@ -1077,4 +1103,62 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val ocrMap: Map<String, String>,
         val ocrProgress: OcrScanProgress,
     )
+
+    private class DerivedCacheKey(
+        val mediaRef: List<MediaItem>,
+        val settings: GallerySettings,
+        val filter: MediaFilter,
+        val searchFilters: SearchFilterState,
+        val showHidden: Boolean,
+        val ocrSize: Int,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is DerivedCacheKey) return false
+            return mediaRef === other.mediaRef &&
+                settings == other.settings &&
+                filter == other.filter &&
+                searchFilters == other.searchFilters &&
+                showHidden == other.showHidden &&
+                ocrSize == other.ocrSize
+        }
+
+        override fun hashCode(): Int {
+            var r = System.identityHashCode(mediaRef)
+            r = 31 * r + settings.hashCode()
+            r = 31 * r + filter.hashCode()
+            r = 31 * r + searchFilters.hashCode()
+            r = 31 * r + showHidden.hashCode()
+            r = 31 * r + ocrSize
+            return r
+        }
+    }
+
+    private data class DerivedGalleryData(
+        val filteredPhotos: List<MediaItem>,
+        val dateGroups: List<MediaDateGroup>,
+        val pinnedAlbums: List<AlbumFolder>,
+        val mainAlbums: List<AlbumFolder>,
+        val othersAlbums: List<AlbumFolder>,
+        val hiddenAlbums: List<AlbumFolder>,
+        val smartCollections: List<SmartCollectionSummary>,
+        val smartTags: List<SmartTagSummary>,
+        val eventHighlights: List<EventHighlight>,
+        val onThisDayCount: Int,
+    )
+
+    private class DerivedMemoCache {
+        @Volatile private var lastKey: DerivedCacheKey? = null
+        @Volatile private var lastValue: DerivedGalleryData? = null
+
+        @Synchronized
+        fun getOrCompute(key: DerivedCacheKey, compute: () -> DerivedGalleryData): DerivedGalleryData {
+            val cached = lastValue
+            if (cached != null && key == lastKey) return cached
+            val fresh = compute()
+            lastKey = key
+            lastValue = fresh
+            return fresh
+        }
+    }
 }

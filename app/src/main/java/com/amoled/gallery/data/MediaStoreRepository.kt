@@ -206,7 +206,10 @@ class MediaStoreRepository(private val context: Context) {
                 c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
             } else -1
 
+            var rowCount = 0
             while (c.moveToNext()) {
+                rowCount++
+                if (rowCount % 250 == 0 && Thread.currentThread().isInterrupted) break
                 val id = c.getLong(idIdx)
                 val uri = ContentUris.withAppendedId(collectionUri, id)
                 val displayName = nameIdx.takeIf { it >= 0 }?.let { c.getString(it) }.orEmpty()

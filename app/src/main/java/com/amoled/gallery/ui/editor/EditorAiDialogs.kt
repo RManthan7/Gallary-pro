@@ -51,10 +51,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -96,6 +98,8 @@ fun CheckerboardSurface(modifier: Modifier = Modifier) {
 fun RemoveBgStudioDialog(
     originalUri: Uri,
     cutout: Bitmap,
+    engineLabel: String = "On-Device AI",
+    statusNote: String? = null,
     onDismiss: () -> Unit,
     onApplyToCanvas: (Bitmap) -> Unit,
     onSavePng: (Bitmap) -> Unit,
@@ -119,14 +123,21 @@ fun RemoveBgStudioDialog(
             ) {
                 Text("Remove BG Studio", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    text = "Drag split",
+                    text = engineLabel,
                     style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
                     color = AmoledPalette.Primary,
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!statusNote.isNullOrBlank()) {
+                    Text(
+                        text = statusNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -148,20 +159,20 @@ fun RemoveBgStudioDialog(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().padding(6.dp),
                     )
-                    Box(
+                    // Clip full-size BEFORE image precisely via clipRect so it NEVER shifts or squishes!
+                    AsyncImage(
+                        model = originalUri,
+                        contentDescription = "Original photo",
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(splitFraction)
-                            .clipToBounds(),
-                    ) {
-                        AsyncImage(
-                            model = originalUri,
-                            contentDescription = "Original photo",
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.CenterStart,
-                            modifier = Modifier.fillMaxSize().padding(6.dp),
-                        )
-                    }
+                            .fillMaxSize()
+                            .padding(6.dp)
+                            .drawWithContent {
+                                clipRect(right = size.width * splitFraction) {
+                                    this@drawWithContent.drawContent()
+                                }
+                            },
+                    )
                     Box(
                         modifier = Modifier.fillMaxHeight().fillMaxWidth(splitFraction),
                         contentAlignment = Alignment.CenterEnd,

@@ -125,8 +125,10 @@ class MediaQualityScanner(private val context: Context) {
 
             val fingerprints = ArrayList<Fingerprinted>(targets.size)
             try {
+                com.amoled.gallery.util.DevicePerfGuard.lowerThreadPriority()
                 for ((idx, item) in targets.withIndex()) {
                     coroutineContext.ensureActive()
+                    com.amoled.gallery.util.DevicePerfGuard.awaitSmoothWindow(context)
                     val bitmap = decodeSmallBitmap(item.uri, maxDimension = 180)
                     if (bitmap != null) {
                         val dHash = computeDHash(bitmap)

@@ -488,17 +488,25 @@ fun MediaGridTile(
     selectMode: Boolean,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
+    cellSizePx: Int = 280,
     modifier: Modifier = Modifier,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val imageRequest = remember(item.uriString, item.dateModifiedSec, item.isVideo) {
+    val thumbPx = cellSizePx.coerceIn(140, 384)
+    val imageRequest = remember(item.uriString, item.dateModifiedSec, item.isVideo, thumbPx) {
         coil.request.ImageRequest.Builder(context)
-            .data(item.uri)
-            .size(320)
+            .data(
+                com.amoled.gallery.util.GridThumbnailKey(
+                    uri = item.uri,
+                    isVideo = item.isVideo,
+                    durationMs = item.durationMs,
+                    targetSizePx = thumbPx,
+                )
+            )
+            .size(thumbPx)
             .precision(coil.size.Precision.INEXACT)
-            .allowRgb565(!item.isVideo)
-            .memoryCacheKey("${item.uriString}_${item.dateModifiedSec}_thumb")
-            .diskCacheKey("${item.uriString}_${item.dateModifiedSec}_thumb")
+            .memoryCacheKey("${item.uriString}_${item.dateModifiedSec}_${thumbPx}")
+            .diskCacheKey("${item.uriString}_${item.dateModifiedSec}_${thumbPx}")
             .crossfade(false)
             .build()
     }
