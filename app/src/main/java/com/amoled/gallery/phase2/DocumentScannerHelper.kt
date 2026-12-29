@@ -16,14 +16,13 @@ data class DocumentScanResult(
     val croppedBitmap: Bitmap,
     val enhancedBwBitmap: Bitmap,
     val extractedText: String,
+    val extractedLines: List<String>,
     val detectedBoundsFraction: String,
 )
 
 /**
- * Smart Document / Receipt / Screenshot Crop & OCR extractor:
- * 1. Detects the primary high-contrast / bright paper region via fast row/col projection.
- * 2. Crops & prepares both full-color and crisp B&W high-contrast document versions.
- * 3. Extracts clean, selectable OCR text via thin Play Services ML Kit Text Recognition.
+ * Smart Document / Receipt / Screenshot Crop & OCR extractor returning both
+ * full text and individually copyable lines with crisp B&W enhancement.
  */
 object DocumentScannerHelper {
 
@@ -49,9 +48,16 @@ object DocumentScannerHelper {
             if (cropped !== working) working.recycle()
 
             val bwEnhanced = applyCrispDocumentFilter(cropped)
-            val text = try {
-                val input = InputImage.fromBitmap(cropped, 0)
-                recognizer.process(input).await().text.trim()
+            val lines = mutableListOf<String>()
+            val fullText = try {
+                val visionText = recognizer.process(InputImage.fromBitmap(cropped, 0)).await()
+                visionText.textBlocks.forEach { block ->
+                    block.lines.forEach { line ->
+                        val clean = line.text.trim()
+                        if (clean.isNotEmpty()) lines.add(clean)
+                    }
+                }
+                visionText.text.trim()
             } catch (_: Exception) {
                 ""
             }
@@ -60,7 +66,8 @@ object DocumentScannerHelper {
             DocumentScanResult(
                 croppedBitmap = cropped,
                 enhancedBwBitmap = bwEnhanced,
-                extractedText = text,
+                extractedText = fullText,
+                extractedLines = lines,
                 detectedBoundsFraction = pct,
             )
         }
@@ -75,7 +82,6 @@ object DocumentScannerHelper {
         sample.getPixels(px, 0, sw, 0, 0, sw, sh)
         if (sample !== source) sample.recycle()
 
-        // Measure per-row and per-col edge energy + brightness to isolate receipt/page from desk/background
         val rowScore = FloatArray(sh)
         val colScore = FloatArray(sw)
         for (y in 1 until sh - 1) {
@@ -129,7 +135,6 @@ object DocumentScannerHelper {
         for (i in src.indices) {
             val c = src[i]
             val lum = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c))
-            // Stretch contrast cleanly so text pops crisp black on near-white paper
             val boosted = (((lum - 128f) * 1.65f) + 148f).toInt().coerceIn(0, 255)
             val v = if (boosted > 220) 255 else if (boosted < 36) 0 else boosted
             out[i] = Color.rgb(v, v, v)

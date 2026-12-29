@@ -13,6 +13,7 @@ data class GallerySettings(
     val gridColumns: Int = 3,
     val defaultStartupTab: StartupTab = StartupTab.PHOTOS,
     val cacheLimitGb: Float = 2.0f,
+    val accentHex: String = "#00F0FF",
 
     // Album customization (persisted strictly gallery-only; never renames device folders)
     val pinnedAlbumIds: Set<String> = emptySet(),

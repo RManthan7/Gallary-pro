@@ -11,6 +11,14 @@ enum class EditorTool(val label: String) {
     DRAW("Draw"),
     ERASE("Erase"),
     TRIM("Trim"),
+    AI("AI"),
+}
+
+enum class AdjustParam(val label: String, val range: ClosedFloatingPointRange<Float>) {
+    BRIGHTNESS("Bright", -0.5f..0.5f),
+    CONTRAST("Contrast", 0.5f..1.6f),
+    SATURATION("Color", 0f..1.8f),
+    TEMPERATURE("Warmth", -1f..1f),
 }
 
 enum class CropPreset(val label: String, val ratio: Float?) {

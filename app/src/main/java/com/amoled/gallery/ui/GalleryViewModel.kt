@@ -847,6 +847,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setGridColumns(columns: Int) = viewModelScope.launch { settingsRepo.setGridColumns(columns) }
     fun setDefaultStartupTab(tab: StartupTab) = viewModelScope.launch { settingsRepo.setDefaultStartupTab(tab) }
     fun setCacheLimitGb(limitGb: Float) = viewModelScope.launch { settingsRepo.setCacheLimitGb(limitGb) }
+    fun setAccentHex(hex: String) = viewModelScope.launch {
+        val normalized = com.amoled.gallery.ui.theme.AccentPresets.normalizeHex(hex)
+        settingsRepo.setAccentHex(normalized)
+    }
 
     fun refreshCacheSize() {
         viewModelScope.launch {

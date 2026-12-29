@@ -35,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         val GRID_COLUMNS = intPreferencesKey("grid_columns")
         val STARTUP_TAB = stringPreferencesKey("default_startup_tab")
         val CACHE_LIMIT_GB = floatPreferencesKey("cache_limit_gb")
+        val ACCENT_HEX = stringPreferencesKey("accent_hex")
 
         val PINNED_ALBUMS = stringSetPreferencesKey("pinned_album_ids")
         val OTHERS_ALBUMS = stringSetPreferencesKey("others_album_ids")
@@ -78,6 +79,7 @@ class SettingsRepository(private val context: Context) {
             gridColumns = (prefs[Keys.GRID_COLUMNS] ?: 3).coerceIn(3, 5),
             defaultStartupTab = StartupTab.fromRoute(prefs[Keys.STARTUP_TAB] ?: StartupTab.PHOTOS.route),
             cacheLimitGb = prefs[Keys.CACHE_LIMIT_GB] ?: 2.0f,
+            accentHex = prefs[Keys.ACCENT_HEX] ?: "#00F0FF",
             pinnedAlbumIds = prefs[Keys.PINNED_ALBUMS].orEmpty(),
             othersAlbumIds = prefs[Keys.OTHERS_ALBUMS].orEmpty(),
             explicitOutsideOthersAlbumIds = prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS].orEmpty(),
@@ -100,6 +102,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setGridColumns(columns: Int) = update { it[Keys.GRID_COLUMNS] = columns.coerceIn(3, 5) }
     suspend fun setDefaultStartupTab(tab: StartupTab) = update { it[Keys.STARTUP_TAB] = tab.route }
     suspend fun setCacheLimitGb(limitGb: Float) = update { it[Keys.CACHE_LIMIT_GB] = limitGb.coerceIn(0.5f, 8.0f) }
+    suspend fun setAccentHex(hex: String) = update { it[Keys.ACCENT_HEX] = hex.trim().uppercase() }
 
     suspend fun toggleAlbumPinned(bucketId: String) = update { prefs ->
         val current = prefs[Keys.PINNED_ALBUMS].orEmpty().toMutableSet()

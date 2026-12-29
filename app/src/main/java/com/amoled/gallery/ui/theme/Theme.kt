@@ -4,6 +4,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 
 private val AmoledShapes = Shapes(
     small = RoundedCornerShape(AmoledRadius.Sm),
@@ -13,11 +14,16 @@ private val AmoledShapes = Shapes(
 )
 
 @Composable
-fun AmoledGalleryTheme(content: @Composable () -> Unit) {
+fun AmoledGalleryTheme(
+    accentHex: String = AccentPresets.DEFAULT_HEX,
+    content: @Composable () -> Unit,
+) {
+    AmoledPalette.applyAccent(accentHex)
+    SideEffect { AmoledPalette.applyAccent(accentHex) }
     MaterialTheme(
-        colorScheme = AmoledColorScheme,
+        colorScheme = buildAmoledColorScheme(),
         typography = AmoledTypography,
         shapes = AmoledShapes,
-        content = content
+        content = content,
     )
 }

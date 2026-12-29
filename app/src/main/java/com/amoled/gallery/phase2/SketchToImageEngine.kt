@@ -67,7 +67,8 @@ object SketchToImageEngine {
         if (working !== composited) working.recycle()
 
         // Optional BYOK cloud fallback (cleanly skipped when unconfigured)
-        if (cloudEndpoint.isNotBlank() && cloudApiKey.isNotBlank()) {
+        val attemptedCloud = cloudEndpoint.isNotBlank() && cloudApiKey.isNotBlank()
+        if (attemptedCloud) {
             val cloudBitmap = runCatching {
                 callByokEndpoint(
                     endpoint = cloudEndpoint,
@@ -88,7 +89,12 @@ object SketchToImageEngine {
         // Offline procedural on-device stylization
         val stylized = stylizeOnDevice(composited, style)
         composited.recycle()
-        SketchRenderResult(stylized, "On-Device · ${style.label}", usedCloud = false)
+        val label = if (attemptedCloud) {
+            "On-Device fallback · ${style.label} (Cloud unavailable)"
+        } else {
+            "On-Device · ${style.label}"
+        }
+        SketchRenderResult(stylized, label, usedCloud = false)
     }
 
     private fun drawSketchOntoBitmap(target: Bitmap, strokes: List<EditorStroke>) {

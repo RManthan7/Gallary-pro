@@ -28,9 +28,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -54,6 +59,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.amoled.gallery.phase2.CutoutBackdrop
@@ -61,6 +67,7 @@ import com.amoled.gallery.phase2.DocumentScanResult
 import com.amoled.gallery.phase2.GeneratedPrompts
 import com.amoled.gallery.phase2.OnDeviceSegmenter
 import com.amoled.gallery.phase2.SketchRenderResult
+import com.amoled.gallery.ui.theme.AccentPresets
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
@@ -85,10 +92,6 @@ fun CheckerboardSurface(modifier: Modifier = Modifier) {
     }
 }
 
-/**
- * Upgraded Remove BG studio dialog with interactive draggable split-screen Before/After
- * comparison and solid / AMOLED / gradient backdrop replacement presets.
- */
 @Composable
 fun RemoveBgStudioDialog(
     originalUri: Uri,
@@ -116,7 +119,7 @@ fun RemoveBgStudioDialog(
             ) {
                 Text("Remove BG Studio", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    text = "Drag to compare",
+                    text = "Drag split",
                     style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
                     color = AmoledPalette.Primary,
                 )
@@ -138,7 +141,6 @@ fun RemoveBgStudioDialog(
                             }
                         },
                 ) {
-                    // Right layer: Cutout / replaced backdrop
                     CheckerboardSurface(modifier = Modifier.fillMaxSize())
                     Image(
                         bitmap = previewBitmap.asImageBitmap(),
@@ -146,15 +148,12 @@ fun RemoveBgStudioDialog(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().padding(6.dp),
                     )
-
-                    // Left clipped layer: Original photo
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(splitFraction)
                             .clipToBounds(),
                     ) {
-                        Box(modifier = Modifier.fillMaxHeight().width((containerWidthPx / 3f).dp))
                         AsyncImage(
                             model = originalUri,
                             contentDescription = "Original photo",
@@ -163,23 +162,12 @@ fun RemoveBgStudioDialog(
                             modifier = Modifier.fillMaxSize().padding(6.dp),
                         )
                     }
-
-                    // Draggable cyan split handle
                     Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(splitFraction),
+                        modifier = Modifier.fillMaxHeight().fillMaxWidth(splitFraction),
                         contentAlignment = Alignment.CenterEnd,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(2.dp)
-                                .fillMaxHeight()
-                                .background(AmoledPalette.Primary),
-                        )
+                        Box(modifier = Modifier.width(2.dp).fillMaxHeight().background(AmoledPalette.Primary))
                     }
-
-                    // Tiny labels
                     Text(
                         text = "BEFORE",
                         style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
@@ -188,7 +176,7 @@ fun RemoveBgStudioDialog(
                             .align(Alignment.TopStart)
                             .padding(8.dp)
                             .clip(CircleShape)
-                            .background(AmoledPalette.Scrim.copy(alpha = 0.7f))
+                            .background(AmoledPalette.Scrim.copy(alpha = 0.72f))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                     Text(
@@ -199,12 +187,11 @@ fun RemoveBgStudioDialog(
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
                             .clip(CircleShape)
-                            .background(AmoledPalette.Scrim.copy(alpha = 0.7f))
+                            .background(AmoledPalette.Scrim.copy(alpha = 0.72f))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
 
-                // Backdrop replacement strip
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -259,11 +246,7 @@ fun SketchResultDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Sketch Rendered", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = result.sourceLabel,
-                    style = MonoSmTextStyle,
-                    color = AmoledPalette.Primary,
-                )
+                Text(text = result.sourceLabel, style = MonoSmTextStyle, color = AmoledPalette.Primary)
             }
         },
         text = {
@@ -303,6 +286,7 @@ fun SketchResultDialog(
 fun PromptGeneratorDialog(
     prompts: GeneratedPrompts,
     onDismiss: () -> Unit,
+    onRegenerate: () -> Unit,
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -310,17 +294,41 @@ fun PromptGeneratorDialog(
     val activeText = when (tabIndex) {
         0 -> prompts.shortPrompt
         1 -> prompts.detailedPrompt
-        else -> prompts.stylizedPrompt
+        2 -> prompts.stylizedPrompt
+        else -> prompts.jsonPrompt
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = AmoledPalette.SurfaceContainer,
-        title = { Text("Image Prompt", color = AmoledPalette.OnSurface) },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Image Prompt", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(AmoledPalette.PrimaryContainer)
+                        .clickable(onClick = onRegenerate)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = "Regenerate", tint = AmoledPalette.Primary, modifier = Modifier.size(14.dp))
+                    Text("Regen", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+                }
+            }
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("Short", "Detailed", "Stylized").forEachIndexed { idx, label ->
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("Short", "Detailed", "Stylized", "JSON").forEachIndexed { idx, label ->
                         val selected = tabIndex == idx
                         Text(
                             text = label,
@@ -334,26 +342,45 @@ fun PromptGeneratorDialog(
                         )
                     }
                 }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    prompts.tags.forEach { tag ->
-                        Text(
-                            text = tag,
-                            style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
-                            color = AmoledPalette.Primary,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(AmoledPalette.PrimaryContainer)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
+
+                // Real measured dominant color swatches
+                if (prompts.swatches.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        prompts.swatches.forEach { swatch ->
+                            val dotColor = AccentPresets.parseHexOrNull(swatch.hex) ?: AmoledPalette.Primary
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AmoledPalette.SurfaceContainerHigh)
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                                )
+                                Text(
+                                    text = "${swatch.hex} ${swatch.sharePercent}%",
+                                    style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                                    color = AmoledPalette.OnSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                 }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(160.dp)
+                        .height(170.dp)
                         .clip(RoundedCornerShape(AmoledRadius.Sm))
                         .background(AmoledPalette.SurfaceContainerLow)
                         .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm))
@@ -363,7 +390,7 @@ fun PromptGeneratorDialog(
                     SelectionContainer {
                         Text(
                             text = activeText,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = if (tabIndex == 3) MonoSmTextStyle else MaterialTheme.typography.bodySmall,
                             color = AmoledPalette.OnSurface,
                         )
                     }
@@ -401,6 +428,12 @@ fun DocumentScanDialog(
     var useBw by remember { mutableStateOf(true) }
     val preview = if (useBw) result.enhancedBwBitmap else result.croppedBitmap
 
+    fun copyText(label: String, text: String) {
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText(label, text))
+        onCopied("Copied to clipboard")
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = AmoledPalette.SurfaceContainer,
@@ -424,11 +457,11 @@ fun DocumentScanDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .height(155.dp)
                         .clip(RoundedCornerShape(AmoledRadius.Sm))
                         .background(AmoledPalette.Scrim)
                         .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm)),
@@ -442,35 +475,63 @@ fun DocumentScanDialog(
                     )
                 }
                 Text(
-                    text = "Detected area: ${result.detectedBoundsFraction} · Selectable text:",
+                    text = "Crop area: ${result.detectedBoundsFraction} · ${result.extractedLines.size} line(s)",
                     style = MonoSmTextStyle,
                     color = AmoledPalette.OnSurfaceVariant,
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(110.dp)
+                        .height(130.dp)
                         .clip(RoundedCornerShape(AmoledRadius.Sm))
                         .background(AmoledPalette.SurfaceContainerLow)
                         .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm))
                         .verticalScroll(rememberScrollState())
                         .padding(8.dp),
                 ) {
-                    SelectionContainer {
+                    if (result.extractedLines.isEmpty()) {
                         Text(
                             text = result.extractedText.ifBlank { "No text recognized in this crop." },
                             style = MaterialTheme.typography.bodySmall,
-                            color = AmoledPalette.OnSurface,
+                            color = AmoledPalette.OnSurfaceVariant,
                         )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            result.extractedLines.forEachIndexed { idx, line ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { copyText("OCR Line", line) }
+                                        .padding(vertical = 3.dp, horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = line,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmoledPalette.OnSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Outlined.ContentCopy,
+                                        contentDescription = "Copy line",
+                                        tint = AmoledPalette.Primary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                if (idx < result.extractedLines.lastIndex) {
+                                    HorizontalDivider(color = AmoledPalette.OutlineVariant.copy(alpha = 0.5f))
+                                }
+                            }
+                        }
                     }
                 }
                 if (result.extractedText.isNotBlank()) {
                     OutlinedButton(
-                        onClick = {
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("Gallary OCR Text", result.extractedText))
-                            onCopied("Extracted text copied")
-                        },
+                        onClick = { copyText("Gallary OCR Text", result.extractedText) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Copy All Text", color = AmoledPalette.Primary)

@@ -72,8 +72,10 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            AmoledGalleryTheme {
-                GalleryRoot(activity = this)
+            val vm: GalleryViewModel = viewModel()
+            val state by vm.uiState.collectAsStateWithLifecycle()
+            AmoledGalleryTheme(accentHex = state.settings.accentHex) {
+                GalleryRoot(activity = this, vm = vm)
             }
         }
     }
@@ -82,7 +84,7 @@ class MainActivity : FragmentActivity() {
 @Composable
 private fun GalleryRoot(
     activity: FragmentActivity,
-    vm: GalleryViewModel = viewModel(),
+    vm: GalleryViewModel,
 ) {
     val context = LocalContext.current
     val state by vm.uiState.collectAsStateWithLifecycle()
@@ -268,6 +270,7 @@ private fun GalleryRoot(
                         ocrProgress = state.ocrProgress,
                         cleanerFlaggedCount = state.cleanerReport.totalFlaggedCount,
                         onBack = ::handleBackAction,
+                        onAccentHexChange = vm::setAccentHex,
                         onGooglePhotosBackupChange = vm::setGooglePhotosBackup,
                         onOnThisDayChange = vm::setOnThisDay,
                         onToggleViewHiddenAlbums = { enable ->
