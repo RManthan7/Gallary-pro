@@ -18,10 +18,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
@@ -40,9 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.amoled.gallery.data.AlbumFolder
 import com.amoled.gallery.ui.GalleryUiState
 import com.amoled.gallery.ui.components.EmptyGalleryState
@@ -57,6 +62,7 @@ fun AlbumsScreen(
     onOpenAlbum: (AlbumFolder) -> Unit,
     onTogglePinned: (String) -> Unit,
     onSetInOthers: (String, Boolean) -> Unit,
+    onResetAlbumDefaults: () -> Unit,
     onSetHidden: (String, Boolean) -> Unit,
     onToggleOthersDrawer: () -> Unit,
     onRequestUnlockHidden: () -> Unit,
@@ -65,16 +71,17 @@ fun AlbumsScreen(
 ) {
     var customizeOpen by remember { mutableStateOf(false) }
 
-    val allToggleableFolders = remember(state.regularAlbums, state.othersAlbums) {
-        (state.regularAlbums + state.othersAlbums).sortedBy { it.name.lowercase() }
+    val allToggleableFolders = remember(state.pinnedAlbums, state.regularAlbums, state.othersAlbums) {
+        (state.pinnedAlbums + state.regularAlbums + state.othersAlbums).sortedBy { it.name.lowercase() }
     }
-    val othersCount = state.othersAlbums.sumOf { it.itemCount }
+    val othersFolderCount = state.othersAlbums.size
+    val othersItemCount = state.othersAlbums.sumOf { it.itemCount }
     val hiddenFolderCount = state.settings.hiddenAlbumIds.size
 
-    if (allToggleableFolders.isEmpty() && state.pinnedAlbums.isEmpty() && state.hiddenAlbums.isEmpty()) {
+    if (allToggleableFolders.isEmpty() && state.hiddenAlbums.isEmpty()) {
         EmptyGalleryState(
             title = if (!state.hasMediaPermission) "Media permission required" else "No albums found",
-            description = "Folders from your device MediaStore will appear here with pinning, custom Others drawer grouping, and gallery-only hiding.",
+            description = "Folders from your device MediaStore will appear here with smart Main Albums, automatic Others grouping, and gallery-only hiding.",
         )
         return
     }
@@ -84,12 +91,12 @@ fun AlbumsScreen(
         contentPadding = PaddingValues(
             start = AmoledSpacing.PageMargin,
             end = AmoledSpacing.PageMargin,
-            top = AmoledSpacing.GutterSm,
-            bottom = 112.dp,
+            top = 6.dp,
+            bottom = 108.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(AmoledSpacing.GutterMd),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Header row matching code.html ("Pinned Folders" + "Customize Albums")
+        // Header row ("Pinned Albums" / "Main Albums" + "Customize Albums")
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -97,14 +104,14 @@ fun AlbumsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (state.pinnedAlbums.isNotEmpty()) "Pinned Folders" else "Folders",
+                    text = if (state.pinnedAlbums.isNotEmpty()) "Pinned Albums" else "Main Albums",
                     style = MaterialTheme.typography.titleMedium,
                     color = AmoledPalette.OnSurface,
                 )
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(AmoledPalette.SurfaceContainerHigh)
+                        .background(if (customizeOpen) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
                         .clickable {
                             customizeOpen = !customizeOpen
                             if (customizeOpen && !state.othersDrawerExpanded) onToggleOthersDrawer()
@@ -114,13 +121,13 @@ fun AlbumsScreen(
                     Text(
                         text = if (customizeOpen) "Done" else "Customize Albums",
                         style = MaterialTheme.typography.labelMedium,
-                        color = AmoledPalette.Primary,
+                        color = if (customizeOpen) AmoledPalette.OnPrimary else AmoledPalette.Primary,
                     )
                 }
             }
         }
 
-        // Pinned Folders 2-column grid
+        // User-pinned albums 2-column grid
         if (state.pinnedAlbums.isNotEmpty()) {
             val rows = state.pinnedAlbums.chunked(2)
             items(rows.size) { idx ->
@@ -134,12 +141,12 @@ fun AlbumsScreen(
             }
         }
 
-        // Regular (outside Others) Folders 2-column grid
+        // Smart Main Albums (Camera, Screenshots, WhatsApp Images/Video, Instagram, Downloads, Pictures, Snapchat, or top active fallback)
         if (state.regularAlbums.isNotEmpty()) {
             if (state.pinnedAlbums.isNotEmpty()) {
                 item {
                     Text(
-                        text = "Other Visible Folders",
+                        text = "Main Albums",
                         style = MaterialTheme.typography.titleMedium,
                         color = AmoledPalette.OnSurface,
                     )
@@ -157,7 +164,7 @@ fun AlbumsScreen(
             }
         }
 
-        // Customizable "Others" Drawer matching code.html
+        // Automatic & Customizable "Others" bucket card
         item {
             Column(
                 modifier = Modifier
@@ -175,15 +182,41 @@ fun AlbumsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Others",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = AmoledPalette.Primary,
-                    )
-                    Text(
-                        text = "$othersCount items",
-                        style = MonoSmTextStyle,
-                        color = AmoledPalette.OnSurfaceVariant,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(AmoledRadius.Sm))
+                                .background(AmoledPalette.PrimaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Folder,
+                                contentDescription = null,
+                                tint = AmoledPalette.Primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Others",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = AmoledPalette.Primary,
+                            )
+                            Text(
+                                text = "$othersFolderCount folder(s) · $othersItemCount items",
+                                style = MonoSmTextStyle,
+                                color = AmoledPalette.OnSurfaceVariant,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (state.othersDrawerExpanded || customizeOpen) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = if (state.othersDrawerExpanded) "Collapse Others" else "Expand Others",
+                        tint = AmoledPalette.Primary,
                     )
                 }
 
@@ -191,11 +224,27 @@ fun AlbumsScreen(
                     HorizontalDivider(color = AmoledPalette.OutlineVariant)
 
                     if (customizeOpen) {
-                        Text(
-                            text = "Checked folders move into Others. Unchecked folders stay outside.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AmoledPalette.OnSurfaceVariant,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Checked = inside Others",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmoledPalette.OnSurfaceVariant,
+                            )
+                            Text(
+                                text = "Reset defaults",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmoledPalette.Primary,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AmoledPalette.PrimaryContainer)
+                                    .clickable(onClick = onResetAlbumDefaults)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
                         allToggleableFolders.forEach { folder ->
                             Row(
                                 modifier = Modifier
@@ -205,14 +254,23 @@ fun AlbumsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "${folder.name} (${folder.itemCount})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AmoledPalette.OnSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = folder.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = AmoledPalette.OnSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append("${folder.itemCount} items")
+                                            if (folder.isPinned) append(" · Pinned")
+                                        },
+                                        style = MonoSmTextStyle,
+                                        color = AmoledPalette.OnSurfaceVariant,
+                                    )
+                                }
                                 Checkbox(
                                     checked = folder.isInOthers,
                                     onCheckedChange = { checked -> onSetInOthers(folder.bucketId, checked) },
@@ -226,45 +284,19 @@ fun AlbumsScreen(
                         }
                     } else if (state.othersAlbums.isEmpty()) {
                         Text(
-                            text = "No folders moved into Others yet. Tap Customize Albums to choose folders.",
+                            text = "All active folders are currently shown in Main Albums. Move any folder here via its ⋮ menu.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AmoledPalette.OnSurfaceVariant,
                         )
                     } else {
                         state.othersAlbums.forEach { folder ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(AmoledRadius.Sm))
-                                    .clickable { onOpenAlbum(folder) }
-                                    .padding(vertical = 6.dp, horizontal = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = folder.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = AmoledPalette.OnSurface,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    text = "${folder.itemCount}",
-                                    style = MonoSmTextStyle,
-                                    color = AmoledPalette.OnSurfaceVariant,
-                                )
-                                Spacer(modifier = Modifier.size(4.dp))
-                                IconButton(
-                                    onClick = { onSetHidden(folder.bucketId, true) },
-                                    modifier = Modifier.size(28.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.VisibilityOff,
-                                        contentDescription = "Hide album in gallery",
-                                        tint = AmoledPalette.OnSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
+                            OthersFolderRow(
+                                folder = folder,
+                                onOpen = { onOpenAlbum(folder) },
+                                onTogglePinned = { onTogglePinned(folder.bucketId) },
+                                onMoveToMain = { onSetInOthers(folder.bucketId, false) },
+                                onHide = { onSetHidden(folder.bucketId, true) },
+                            )
                         }
                     }
                 }
@@ -369,6 +401,120 @@ fun AlbumsScreen(
 }
 
 @Composable
+private fun OthersFolderRow(
+    folder: AlbumFolder,
+    onOpen: () -> Unit,
+    onTogglePinned: () -> Unit,
+    onMoveToMain: () -> Unit,
+    onHide: () -> Unit,
+) {
+    val context = LocalContext.current
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val thumbRequest = remember(folder.coverUri) {
+        folder.coverUri?.let { uri ->
+            ImageRequest.Builder(context)
+                .data(uri)
+                .size(160)
+                .precision(Precision.INEXACT)
+                .allowRgb565(true)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(AmoledRadius.Sm))
+            .clickable(onClick = onOpen)
+            .padding(vertical = 5.dp, horizontal = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(AmoledRadius.Sm))
+                .background(AmoledPalette.SurfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (thumbRequest != null) {
+                AsyncImage(
+                    model = thumbRequest,
+                    contentDescription = folder.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.Folder,
+                    contentDescription = null,
+                    tint = AmoledPalette.OnSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = folder.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = AmoledPalette.OnSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${folder.itemCount} items",
+                style = MonoSmTextStyle,
+                color = AmoledPalette.OnSurfaceVariant,
+            )
+        }
+
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier.size(30.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.MoreVert,
+                    contentDescription = "Folder options",
+                    tint = AmoledPalette.OnSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = AmoledPalette.SurfaceContainerHigh,
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Move to Main Albums") },
+                    onClick = {
+                        menuExpanded = false
+                        onMoveToMain()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Pin folder") },
+                    onClick = {
+                        menuExpanded = false
+                        onTogglePinned()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Hide in gallery") },
+                    onClick = {
+                        menuExpanded = false
+                        onHide()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AlbumCardRow(
     albums: List<AlbumFolder>,
     onOpenAlbum: (AlbumFolder) -> Unit,
@@ -405,7 +551,20 @@ private fun AlbumCard(
     onToggleHidden: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var menuExpanded by remember { mutableStateOf(false) }
+
+    val coverRequest = remember(album.coverUri) {
+        album.coverUri?.let { uri ->
+            ImageRequest.Builder(context)
+                .data(uri)
+                .size(320)
+                .precision(Precision.INEXACT)
+                .allowRgb565(true)
+                .crossfade(false)
+                .build()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -427,9 +586,9 @@ private fun AlbumCard(
                 .clip(RoundedCornerShape(AmoledRadius.Sm))
                 .background(AmoledPalette.SurfaceContainerHigh),
         ) {
-            if (album.coverUri != null) {
+            if (coverRequest != null) {
                 AsyncImage(
-                    model = album.coverUri,
+                    model = coverRequest,
                     contentDescription = album.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -477,7 +636,7 @@ private fun AlbumCard(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text(if (album.isInOthers) "Move outside Others" else "Move into Others") },
+                        text = { Text(if (album.isInOthers) "Move to Main Albums" else "Move to Others") },
                         onClick = {
                             menuExpanded = false
                             onMoveToOthers()

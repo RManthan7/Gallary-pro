@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.amoled.gallery.GalleryApp
 import com.amoled.gallery.data.AlbumFolder
+import com.amoled.gallery.data.AlbumGroupingPolicy
 import com.amoled.gallery.data.CustomCollection
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.MediaDateGroup
@@ -246,6 +247,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         val nonHiddenAlbums = groupedAlbums.filterNot { it.isHidden }
         val hiddenAlbums = if (showHidden) groupedAlbums.filter { it.isHidden } else emptyList()
+        val classifiedAlbums = AlbumGroupingPolicy.classify(
+            nonHiddenAlbums = nonHiddenAlbums,
+            pinnedIds = currentSettings.pinnedAlbumIds,
+            explicitInOthersIds = currentSettings.othersAlbumIds,
+            explicitOutsideOthersIds = currentSettings.explicitOutsideOthersAlbumIds,
+        )
 
         val visibleFaceClusters = if (ai.showHiddenPeople) {
             ai.clusters
@@ -271,9 +278,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             allMedia = allMedia,
             filteredPhotos = filteredPhotos,
             photoDateGroups = MediaStoreRepository.groupByDate(filteredPhotos),
-            pinnedAlbums = nonHiddenAlbums.filter { it.isPinned },
-            regularAlbums = nonHiddenAlbums.filter { !it.isPinned && !it.isInOthers },
-            othersAlbums = nonHiddenAlbums.filter { !it.isPinned && it.isInOthers },
+            pinnedAlbums = classifiedAlbums.pinned,
+            regularAlbums = classifiedAlbums.main,
+            othersAlbums = classifiedAlbums.others,
             hiddenAlbums = hiddenAlbums,
             smartCollections = SmartCollectionsEngine.summarizeAll(allMedia, currentSettings),
             smartTags = SmartCollectionsEngine.summarizeSmartTags(allMedia, currentSettings, ai.ocrMap),
@@ -539,7 +546,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleOthersDrawer() { _othersExpanded.value = !_othersExpanded.value }
     fun toggleAlbumPinned(bucketId: String) { viewModelScope.launch { settingsRepo.toggleAlbumPinned(bucketId) } }
-    fun setAlbumInOthers(bucketId: String, inOthers: Boolean) { viewModelScope.launch { settingsRepo.setAlbumInOthers(bucketId, inOthers) } }
+    fun setAlbumInOthers(bucketId: String, inOthers: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setAlbumInOthers(bucketId, inOthers)
+            emitMessage(if (inOthers) "Moved to Others" else "Moved to Main Albums")
+        }
+    }
+
+    fun resetAlbumGroupingDefaults() {
+        viewModelScope.launch {
+            settingsRepo.resetAlbumGroupingOverrides()
+            emitMessage("Reset to smart album defaults")
+        }
+    }
 
     fun setAlbumHidden(bucketId: String, hidden: Boolean) {
         viewModelScope.launch {

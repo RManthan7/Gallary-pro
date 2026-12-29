@@ -17,6 +17,7 @@ data class GallerySettings(
     // Album customization (persisted strictly gallery-only; never renames device folders)
     val pinnedAlbumIds: Set<String> = emptySet(),
     val othersAlbumIds: Set<String> = emptySet(),
+    val explicitOutsideOthersAlbumIds: Set<String> = emptySet(),
     val hiddenAlbumIds: Set<String> = emptySet(),
 
     // Gallery-only soft trash (maps item URI string -> trashed epoch millis)

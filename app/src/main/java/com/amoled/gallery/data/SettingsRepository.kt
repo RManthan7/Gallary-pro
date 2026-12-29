@@ -38,6 +38,7 @@ class SettingsRepository(private val context: Context) {
 
         val PINNED_ALBUMS = stringSetPreferencesKey("pinned_album_ids")
         val OTHERS_ALBUMS = stringSetPreferencesKey("others_album_ids")
+        val EXPLICIT_OUTSIDE_OTHERS_ALBUMS = stringSetPreferencesKey("explicit_outside_others_album_ids")
         val HIDDEN_ALBUMS = stringSetPreferencesKey("hidden_album_ids")
         val TRASH_ENTRIES = stringSetPreferencesKey("gallery_trash_entries")
         val CUSTOM_COLLECTIONS = stringSetPreferencesKey("custom_collections")
@@ -77,6 +78,7 @@ class SettingsRepository(private val context: Context) {
             cacheLimitGb = prefs[Keys.CACHE_LIMIT_GB] ?: 2.0f,
             pinnedAlbumIds = prefs[Keys.PINNED_ALBUMS].orEmpty(),
             othersAlbumIds = prefs[Keys.OTHERS_ALBUMS].orEmpty(),
+            explicitOutsideOthersAlbumIds = prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS].orEmpty(),
             hiddenAlbumIds = prefs[Keys.HIDDEN_ALBUMS].orEmpty(),
             galleryTrashEntries = trashMap,
             customCollections = collections,
@@ -97,17 +99,41 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun toggleAlbumPinned(bucketId: String) = update { prefs ->
         val current = prefs[Keys.PINNED_ALBUMS].orEmpty().toMutableSet()
-        if (!current.add(bucketId)) current.remove(bucketId)
+        if (!current.add(bucketId)) {
+            current.remove(bucketId)
+        } else {
+            // Pinning promotes the folder out of Others explicitly
+            val others = prefs[Keys.OTHERS_ALBUMS].orEmpty().toMutableSet()
+            others.remove(bucketId)
+            prefs[Keys.OTHERS_ALBUMS] = others
+        }
         prefs[Keys.PINNED_ALBUMS] = current
     }
 
     /**
-     * Toggles whether a folder sits inside the collapsible "Others" drawer or stays outside.
+     * Explicitly moves a folder into Others or outside to Main Albums,
+     * persisting the user override cleanly across app restarts.
      */
     suspend fun setAlbumInOthers(bucketId: String, inOthers: Boolean) = update { prefs ->
-        val current = prefs[Keys.OTHERS_ALBUMS].orEmpty().toMutableSet()
-        if (inOthers) current.add(bucketId) else current.remove(bucketId)
-        prefs[Keys.OTHERS_ALBUMS] = current
+        val inOthersSet = prefs[Keys.OTHERS_ALBUMS].orEmpty().toMutableSet()
+        val outsideSet = prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS].orEmpty().toMutableSet()
+        if (inOthers) {
+            inOthersSet.add(bucketId)
+            outsideSet.remove(bucketId)
+            // Ensure moving a pinned folder into Others also unpins it immediately
+            val pinned = prefs[Keys.PINNED_ALBUMS].orEmpty().toMutableSet()
+            if (pinned.remove(bucketId)) prefs[Keys.PINNED_ALBUMS] = pinned
+        } else {
+            inOthersSet.remove(bucketId)
+            outsideSet.add(bucketId)
+        }
+        prefs[Keys.OTHERS_ALBUMS] = inOthersSet
+        prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS] = outsideSet
+    }
+
+    suspend fun resetAlbumGroupingOverrides() = update { prefs ->
+        prefs.remove(Keys.OTHERS_ALBUMS)
+        prefs.remove(Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS)
     }
 
     /**

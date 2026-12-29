@@ -326,6 +326,7 @@ private fun GalleryRoot(
                                 onOpenAlbum = vm::openAlbumDetail,
                                 onTogglePinned = vm::toggleAlbumPinned,
                                 onSetInOthers = vm::setAlbumInOthers,
+                                onResetAlbumDefaults = vm::resetAlbumGroupingDefaults,
                                 onSetHidden = vm::setAlbumHidden,
                                 onToggleOthersDrawer = vm::toggleOthersDrawer,
                                 onRequestUnlockHidden = ::requestUnlockHidden,
