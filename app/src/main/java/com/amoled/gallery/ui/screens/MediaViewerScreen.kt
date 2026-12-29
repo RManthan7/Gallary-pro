@@ -1,6 +1,11 @@
 package com.amoled.gallery.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -24,29 +29,42 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.BlurOn
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +74,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,30 +83,43 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.ui.editor.EditorTool
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
+import com.amoled.gallery.util.MediaInspectorDetails
+import com.amoled.gallery.util.MediaMetadataInspector
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+private const val FRAME_STEP_MS = 33L // ~1 frame at 30fps
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaViewerScreen(
     items: List<MediaItem>,
     initialItemUri: String,
     onBack: () -> Unit,
-    onEdit: (MediaItem) -> Unit,
-    onShare: (MediaItem) -> Unit,
+    onEdit: (MediaItem, EditorTool?) -> Unit,
+    onShare: (MediaItem, Boolean?) -> Unit,
     onDelete: (MediaItem) -> Unit,
+    onFrameCaptured: (Uri) -> Unit,
+    onNotify: (String) -> Unit,
     onCurrentItemChanged: (MediaItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -96,21 +128,27 @@ fun MediaViewerScreen(
         return
     }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     val initialIndex = remember(initialItemUri, items.size) {
         items.indexOfFirst { it.uriString == initialItemUri }.coerceIn(0, items.lastIndex)
     }
     val pagerState = rememberPagerState(initialPage = initialIndex) { items.size }
 
     var chromeVisible by remember { mutableStateOf(true) }
-    var showInfoDialog by remember { mutableStateOf(false) }
+    var showInspectorSheet by remember { mutableStateOf(false) }
+    var showShareMenu by remember { mutableStateOf(false) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
+    var isCapturingFrame by remember { mutableStateOf(false) }
 
-    // Video state hoisted so the bottom bar shows seekbar + play/pause cleanly
+    // Video state hoisted so the bottom bar shows seekbar, frame-step, mute, and PNG capture
     var videoPlaying by remember { mutableStateOf(false) }
     var videoMuted by remember { mutableStateOf(false) }
     var videoPositionMs by remember { mutableLongStateOf(0L) }
     var videoDurationMs by remember { mutableLongStateOf(0L) }
     var activeVideoView by remember { mutableStateOf<VideoView?>(null) }
+    var activeMediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     val currentItem = items.getOrNull(pagerState.currentPage) ?: items.first()
 
@@ -119,12 +157,61 @@ fun MediaViewerScreen(
         videoPlaying = false
         videoPositionMs = 0L
         videoDurationMs = currentItem.durationMs
+        activeMediaPlayer = null
+        showShareMenu = false
         onCurrentItemChanged(currentItem)
     }
 
-    // Intercept back press when Info sheet is open before leaving Viewer
-    BackHandler(enabled = showInfoDialog) {
-        showInfoDialog = false
+    fun seekExact(targetMs: Long) {
+        val dur = maxOf(videoDurationMs, currentItem.durationMs, 1L)
+        val clamped = targetMs.coerceIn(0L, dur)
+        videoPositionMs = clamped
+        val mp = activeMediaPlayer
+        val vv = activeVideoView
+        if (mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { mp.seekTo(clamped, MediaPlayer.SEEK_CLOSEST) }
+                .onFailure { vv?.seekTo(clamped.toInt()) }
+        } else {
+            vv?.seekTo(clamped.toInt())
+        }
+    }
+
+    fun stepFrame(deltaMs: Long) {
+        val vv = activeVideoView ?: return
+        if (vv.isPlaying) {
+            runCatching { vv.pause() }
+            videoPlaying = false
+        }
+        val currentMs = runCatching { vv.currentPosition.toLong() }.getOrDefault(videoPositionMs)
+        seekExact(currentMs + deltaMs)
+    }
+
+    fun captureCurrentFrame() {
+        if (!currentItem.isVideo || isCapturingFrame) return
+        val vv = activeVideoView
+        if (vv != null && vv.isPlaying) {
+            runCatching { vv.pause() }
+            videoPlaying = false
+        }
+        val captureMs = runCatching { vv?.currentPosition?.toLong() ?: videoPositionMs }.getOrDefault(videoPositionMs)
+        scope.launch {
+            isCapturingFrame = true
+            val res = MediaMetadataInspector.captureVideoFrameToPng(context, currentItem, captureMs)
+            isCapturingFrame = false
+            res.onSuccess { uri ->
+                onNotify("Saved PNG frame at ${formatMsPrecise(captureMs)}")
+                onFrameCaptured(uri)
+            }.onFailure { err ->
+                onNotify("Frame capture failed: ${err.message ?: "Error"}")
+            }
+        }
+    }
+
+    BackHandler(enabled = showInspectorSheet || showShareMenu) {
+        when {
+            showShareMenu -> showShareMenu = false
+            showInspectorSheet -> showInspectorSheet = false
+        }
     }
 
     Box(
@@ -146,8 +233,11 @@ fun MediaViewerScreen(
                     isActive = isActive,
                     isMuted = videoMuted,
                     onToggleChrome = { chromeVisible = !chromeVisible },
-                    onVideoViewReady = { view ->
-                        if (isActive) activeVideoView = view
+                    onVideoViewReady = { view, mp ->
+                        if (isActive) {
+                            activeVideoView = view
+                            if (mp != null) activeMediaPlayer = mp
+                        }
                     },
                     onPlaybackStateChanged = { playing, posMs, durMs ->
                         if (isActive) {
@@ -225,12 +315,12 @@ fun MediaViewerScreen(
                         .size(40.dp)
                         .clip(CircleShape)
                         .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.9f))
-                        .clickable { showInfoDialog = true },
+                        .clickable { showInspectorSheet = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Info,
-                        contentDescription = "Media info",
+                        contentDescription = "Inspector sheet",
                         tint = AmoledPalette.OnSurface,
                     )
                 }
@@ -269,7 +359,7 @@ fun MediaViewerScreen(
             }
         }
 
-        // Bottom overlay chrome: optional video seekbar + AMOLED action bar
+        // Bottom overlay chrome: creator video bar + AMOLED action dock
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(),
@@ -281,89 +371,149 @@ fun MediaViewerScreen(
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, AmoledPalette.Scrim.copy(alpha = 0.9f))
+                            colors = listOf(Color.Transparent, AmoledPalette.Scrim.copy(alpha = 0.92f))
                         )
                     )
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Video seekbar + timestamps + mute button
+                // Creator Video Controls: seekbar + frame-step (-1f / +1f) + mute + exact PNG frame capture
                 if (currentItem.isVideo) {
                     val safeDuration = maxOf(videoDurationMs, currentItem.durationMs, 1L)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(AmoledRadius.Md))
-                            .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.88f))
+                            .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.92f))
                             .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md))
                             .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            IconButton(
-                                onClick = {
-                                    val vv = activeVideoView
-                                    if (vv != null) {
-                                        if (vv.isPlaying) {
-                                            vv.pause()
-                                            videoPlaying = false
-                                        } else {
-                                            vv.start()
-                                            videoPlaying = true
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.size(32.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (videoPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                                    contentDescription = if (videoPlaying) "Pause" else "Play",
-                                    tint = AmoledPalette.Primary,
-                                )
-                            }
                             Text(
-                                text = formatMs(videoPositionMs),
-                                style = MonoSmTextStyle,
-                                color = AmoledPalette.OnSurface,
+                                text = formatMsPrecise(videoPositionMs),
+                                style = MonoSmTextStyle.copy(fontSize = 11.sp),
+                                color = AmoledPalette.Primary,
                             )
                             Slider(
                                 value = (videoPositionMs.toFloat() / safeDuration).coerceIn(0f, 1f),
-                                onValueChange = { frac ->
-                                    val targetMs = (frac * safeDuration).toLong()
-                                    videoPositionMs = targetMs
-                                    activeVideoView?.seekTo(targetMs.toInt())
-                                },
+                                onValueChange = { frac -> seekExact((frac * safeDuration).toLong()) },
                                 colors = SliderDefaults.colors(
                                     thumbColor = AmoledPalette.Primary,
                                     activeTrackColor = AmoledPalette.Primary,
                                     inactiveTrackColor = AmoledPalette.SurfaceContainerHighest,
                                 ),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).height(26.dp),
                             )
                             Text(
                                 text = formatMs(safeDuration),
-                                style = MonoSmTextStyle,
+                                style = MonoSmTextStyle.copy(fontSize = 11.sp),
                                 color = AmoledPalette.OnSurfaceVariant,
                             )
-                            IconButton(
-                                onClick = { videoMuted = !videoMuted },
-                                modifier = Modifier.size(32.dp),
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Icon(
-                                    imageVector = if (videoMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
-                                    contentDescription = if (videoMuted) "Unmute" else "Mute",
-                                    tint = AmoledPalette.OnSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
+                                IconButton(onClick = { stepFrame(-FRAME_STEP_MS) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.SkipPrevious,
+                                        contentDescription = "Previous frame",
+                                        tint = AmoledPalette.OnSurface,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val vv = activeVideoView
+                                        if (vv != null) {
+                                            if (vv.isPlaying) {
+                                                vv.pause()
+                                                videoPlaying = false
+                                            } else {
+                                                vv.start()
+                                                videoPlaying = true
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(AmoledPalette.PrimaryContainer),
+                                ) {
+                                    Icon(
+                                        imageVector = if (videoPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                        contentDescription = if (videoPlaying) "Pause" else "Play",
+                                        tint = AmoledPalette.Primary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                IconButton(onClick = { stepFrame(FRAME_STEP_MS) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.SkipNext,
+                                        contentDescription = "Next frame",
+                                        tint = AmoledPalette.OnSurface,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { videoMuted = !videoMuted },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (videoMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                        contentDescription = if (videoMuted) "Unmute" else "Mute",
+                                        tint = if (videoMuted) AmoledPalette.Error else AmoledPalette.OnSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AmoledPalette.PrimaryContainer)
+                                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.45f), CircleShape)
+                                    .clickable(enabled = !isCapturingFrame, onClick = ::captureCurrentFrame)
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (isCapturingFrame) {
+                                    CircularProgressIndicator(
+                                        color = AmoledPalette.Primary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CameraAlt,
+                                        contentDescription = "Capture PNG frame",
+                                        tint = AmoledPalette.Primary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "Frame PNG",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmoledPalette.OnPrimaryContainer,
                                 )
                             }
                         }
                     }
                 }
 
-                // Refined AMOLED glass pill action bar: Edit · Share · Trash · Info
+                // Refined AMOLED glass pill action bar: Edit · Blur · Share (with clean no-EXIF) · Trash · Info
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -380,31 +530,68 @@ fun MediaViewerScreen(
                             .background(AmoledPalette.Primary)
                             .clickable {
                                 activeVideoView?.pause()
-                                onEdit(currentItem)
+                                onEdit(currentItem, null)
                             }
-                            .padding(horizontal = 18.dp, vertical = 9.dp),
+                            .padding(horizontal = 15.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
                             contentDescription = "Edit",
                             tint = AmoledPalette.OnPrimary,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                         Text(
                             text = "Edit",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             color = AmoledPalette.OnPrimary,
                         )
                     }
 
-                    ViewerIconAction(
-                        icon = Icons.Outlined.Share,
-                        label = "Share",
-                        tint = AmoledPalette.OnSurface,
-                        onClick = { onShare(currentItem) },
-                    )
+                    if (!currentItem.isVideo) {
+                        ViewerIconAction(
+                            icon = Icons.Outlined.BlurOn,
+                            label = "Blur",
+                            tint = AmoledPalette.OnSurface,
+                            onClick = { onEdit(currentItem, EditorTool.BLUR) },
+                        )
+                    }
+
+                    Box {
+                        ViewerIconAction(
+                            icon = Icons.Outlined.Share,
+                            label = "Share",
+                            tint = AmoledPalette.OnSurface,
+                            onClick = {
+                                if (currentItem.isVideo) onShare(currentItem, null)
+                                else showShareMenu = true
+                            },
+                        )
+                        DropdownMenu(
+                            expanded = showShareMenu,
+                            onDismissRequest = { showShareMenu = false },
+                            containerColor = AmoledPalette.SurfaceContainer,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Share (Default)", color = AmoledPalette.OnSurface) },
+                                leadingIcon = { Icon(Icons.Outlined.Share, null, tint = AmoledPalette.OnSurfaceVariant) },
+                                onClick = {
+                                    showShareMenu = false
+                                    onShare(currentItem, null)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share without EXIF", color = AmoledPalette.Primary) },
+                                leadingIcon = { Icon(Icons.Outlined.Security, null, tint = AmoledPalette.Primary) },
+                                onClick = {
+                                    showShareMenu = false
+                                    onShare(currentItem, true)
+                                },
+                            )
+                        }
+                    }
+
                     ViewerIconAction(
                         icon = Icons.Outlined.DeleteOutline,
                         label = "Trash",
@@ -415,24 +602,40 @@ fun MediaViewerScreen(
                         icon = Icons.Outlined.Info,
                         label = "Info",
                         tint = AmoledPalette.OnSurfaceVariant,
-                        onClick = { showInfoDialog = true },
+                        onClick = { showInspectorSheet = true },
                     )
                 }
             }
         }
     }
 
-    if (showInfoDialog) {
-        MediaInfoDialog(
-            item = currentItem,
-            onDismiss = { showInfoDialog = false },
-        )
+    if (showInspectorSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showInspectorSheet = false },
+            sheetState = sheetState,
+            containerColor = AmoledPalette.SurfaceContainer,
+            contentColor = AmoledPalette.OnSurface,
+        ) {
+            MediaInspectorSheetContent(
+                item = currentItem,
+                onCopyPath = { text ->
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Media path", text))
+                    onNotify("Path copied")
+                },
+                onShareNoExif = {
+                    showInspectorSheet = false
+                    onShare(currentItem, true)
+                },
+            )
+        }
     }
 }
 
 @Composable
 private fun ViewerIconAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     label: String,
     tint: Color,
     onClick: () -> Unit,
@@ -442,10 +645,10 @@ private fun ViewerIconAction(
         modifier = Modifier
             .clip(RoundedCornerShape(AmoledRadius.Sm))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
-        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(19.dp))
+        Text(text = label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = tint)
     }
 }
 
@@ -539,7 +742,7 @@ private fun VideoViewerPage(
     isActive: Boolean,
     isMuted: Boolean,
     onToggleChrome: () -> Unit,
-    onVideoViewReady: (VideoView) -> Unit,
+    onVideoViewReady: (VideoView, MediaPlayer?) -> Unit,
     onPlaybackStateChanged: (playing: Boolean, positionMs: Long, durationMs: Long) -> Unit,
 ) {
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
@@ -551,10 +754,10 @@ private fun VideoViewerPage(
         runCatching { mediaPlayerRef?.setVolume(vol, vol) }
     }
 
-    LaunchedEffect(isActive, videoViewRef) {
+    LaunchedEffect(isActive, videoViewRef, mediaPlayerRef) {
         val vv = videoViewRef ?: return@LaunchedEffect
         if (isActive) {
-            onVideoViewReady(vv)
+            onVideoViewReady(vv, mediaPlayerRef)
             vv.start()
         } else {
             if (vv.isPlaying) vv.pause()
@@ -570,7 +773,7 @@ private fun VideoViewerPage(
                 val dur = runCatching { vv.duration.toLong() }.getOrDefault(preparedDuration.toLong())
                 onPlaybackStateChanged(playing, pos, dur)
             }
-            delay(250L)
+            delay(180L)
         }
     }
 
@@ -598,11 +801,14 @@ private fun VideoViewerPage(
                         val vol = if (isMuted) 0f else 1f
                         mp.setVolume(vol, vol)
                         preparedDuration = mp.duration
-                        if (isActive) start()
+                        if (isActive) {
+                            onVideoViewReady(this, mp)
+                            start()
+                        }
                         onPlaybackStateChanged(isActive, 0L, mp.duration.toLong())
                     }
                     videoViewRef = this
-                    if (isActive) onVideoViewReady(this)
+                    if (isActive) onVideoViewReady(this, null)
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -611,10 +817,18 @@ private fun VideoViewerPage(
 }
 
 @Composable
-private fun MediaInfoDialog(
+private fun MediaInspectorSheetContent(
     item: MediaItem,
-    onDismiss: () -> Unit,
+    onCopyPath: (String) -> Unit,
+    onShareNoExif: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var details by remember(item.uriString) { mutableStateOf<MediaInspectorDetails?>(null) }
+
+    LaunchedEffect(item.uriString) {
+        details = MediaMetadataInspector.inspect(context, item)
+    }
+
     val dateFormatter = remember {
         DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.getDefault())
     }
@@ -639,37 +853,160 @@ private fun MediaInfoDialog(
         }
     } else "Unknown"
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = AmoledPalette.SurfaceContainer,
-        title = { Text("Media Info", color = AmoledPalette.OnSurface) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                InfoRow("File", item.displayName)
-                HorizontalDivider(color = AmoledPalette.OutlineVariant)
-                InfoRow("Date", formattedDate)
-                InfoRow("Dimensions", dimsText)
-                InfoRow("Size", sizeText)
-                InfoRow("Format", item.mimeType.ifBlank { "Unknown" })
-                if (item.isVideo && item.durationMs > 0L) {
-                    InfoRow("Duration", formatMs(item.durationMs))
-                }
-                InfoRow("Folder", item.relativePath.ifBlank { item.bucketName })
-                if (item.badgeLabel.isNotEmpty()) {
-                    InfoRow("Tag", item.badgeLabel)
+    val fullPath = buildString {
+        if (item.relativePath.isNotBlank()) {
+            append(item.relativePath.trimEnd('/'))
+            append('/')
+        } else if (item.bucketName.isNotBlank()) {
+            append(item.bucketName)
+            append('/')
+        }
+        append(item.displayName)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Inspector", style = MaterialTheme.typography.titleLarge, color = AmoledPalette.OnSurface)
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmoledPalette.OnSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (details?.hasSensitiveExif == true) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(AmoledPalette.ErrorContainer)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("EXIF Present", style = MonoSmTextStyle.copy(fontSize = 10.sp), color = AmoledPalette.OnErrorContainer)
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = AmoledPalette.Primary)
+        }
+
+        // Core File Specs Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(AmoledRadius.Md))
+                .background(AmoledPalette.SurfaceContainerHigh)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            InspectorRow("Resolution", dimsText)
+            InspectorRow("Size", sizeText)
+            InspectorRow("Format", item.mimeType.ifBlank { "Unknown" })
+            InspectorRow("Modified", formattedDate)
+            if (item.isVideo && item.durationMs > 0L) {
+                InspectorRow("Duration", formatMs(item.durationMs))
             }
-        },
-    )
+            InspectorRow("Path", fullPath)
+        }
+
+        // Camera / Video EXIF Card
+        val info = details
+        if (info != null) {
+            val hasAnyExif = info.cameraMakeModel != null || info.lens != null ||
+                info.aperture != null || info.shutterSpeed != null || info.iso != null ||
+                info.focalLength != null || info.dateTaken != null || info.gpsCoordinates != null ||
+                info.videoBitrateMbps != null || info.videoFrameRate != null
+
+            if (hasAnyExif) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AmoledRadius.Md))
+                        .background(AmoledPalette.SurfaceContainerHigh)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (item.isVideo) "Video Stream" else "Camera & EXIF",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AmoledPalette.Primary,
+                    )
+                    info.cameraMakeModel?.let { InspectorRow("Camera", it) }
+                    info.lens?.let { InspectorRow("Lens", it) }
+                    val exposureLine = listOfNotNull(info.aperture, info.shutterSpeed, info.iso, info.focalLength).joinToString(" · ")
+                    if (exposureLine.isNotEmpty()) InspectorRow("Exposure", exposureLine)
+                    info.dateTaken?.let { InspectorRow("Captured", it) }
+                    info.orientation?.let { InspectorRow("Orientation", it) }
+                    info.videoBitrateMbps?.let { InspectorRow("Bitrate", it) }
+                    info.videoFrameRate?.let { InspectorRow("Frame Rate", it) }
+                    info.gpsCoordinates?.let { InspectorRow("GPS", it) }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AmoledPalette.Primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Reading EXIF metadata...", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+            }
+        }
+
+        // Quick actions
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(CircleShape)
+                    .background(AmoledPalette.SurfaceContainerHigh)
+                    .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+                    .clickable { onCopyPath(fullPath) }
+                    .padding(vertical = 11.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.ContentCopy, null, tint = AmoledPalette.OnSurface, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Copy Path", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnSurface)
+            }
+
+            if (!item.isVideo) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(CircleShape)
+                        .background(AmoledPalette.Primary)
+                        .clickable(onClick = onShareNoExif)
+                        .padding(vertical = 11.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Security, null, tint = AmoledPalette.OnPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Share No EXIF", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnPrimary)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+    }
 }
 
 @Composable
-private fun InfoRow(label: String, value: String) {
+private fun InspectorRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -683,10 +1020,12 @@ private fun InfoRow(label: String, value: String) {
         )
         Text(
             text = value,
-            style = MonoSmTextStyle,
+            style = MonoSmTextStyle.copy(fontSize = 11.sp),
             color = AmoledPalette.OnSurface,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
@@ -696,4 +1035,13 @@ private fun formatMs(ms: Long): String {
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return "$mins:${secs.toString().padStart(2, '0')}"
+}
+
+private fun formatMsPrecise(ms: Long): String {
+    val clamped = ms.coerceAtLeast(0L)
+    val totalSec = clamped / 1000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    val hundredths = (clamped % 1000L) / 10L
+    return "$mins:${secs.toString().padStart(2, '0')}.${hundredths.toString().padStart(2, '0')}"
 }

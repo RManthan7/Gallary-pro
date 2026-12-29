@@ -47,6 +47,7 @@ import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.BlurOn
 import androidx.compose.material.icons.outlined.Brush
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Crop
@@ -126,6 +127,7 @@ import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
 import com.amoled.gallery.util.HeifConverter
 import com.amoled.gallery.util.MediaEditorExporter
+import com.amoled.gallery.util.PrivacyBlurRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -135,6 +137,7 @@ import java.util.Locale
 fun EditorScreen(
     item: MediaItem,
     convertHeifToJpeg: Boolean,
+    initialTool: EditorTool? = null,
     ocrText: String = "",
     sketchCloudEndpoint: String = "",
     sketchCloudApiKey: String = "",
@@ -148,19 +151,24 @@ fun EditorScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var state by remember(item.uriString) {
-        mutableStateOf(
-            EditorState(activeTool = if (item.isVideo) EditorTool.TRIM else EditorTool.ADJUST)
-        )
+    var state by remember(item.uriString, initialTool) {
+        val defaultTool = when {
+            item.isVideo -> EditorTool.TRIM
+            initialTool != null -> initialTool
+            else -> EditorTool.ADJUST
+        }
+        mutableStateOf(EditorState(activeTool = defaultTool))
     }
     var activeAdjustParam by remember { mutableStateOf(AdjustParam.BRIGHTNESS) }
     var isComparingOriginal by remember { mutableStateOf(false) }
 
     val activeStrokePoints = remember { mutableStateListOf<Offset>() }
+    val activeBlurPoints = remember { mutableStateListOf<Offset>() }
     val activeErasePoints = remember { mutableStateListOf<Offset>() }
 
     // Undo / Redo stacks
     val drawRedoStack = remember(item.uriString) { mutableStateListOf<EditorStroke>() }
+    val blurRedoStack = remember(item.uriString) { mutableStateListOf<EditorStroke>() }
     val eraseRedoStack = remember(item.uriString) { mutableStateListOf<EditorStroke>() }
     var workingBaseBitmap by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
     val bitmapUndoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
@@ -331,6 +339,44 @@ fun EditorScreen(
                 onNotify("Object erased — hold image to compare")
             } catch (e: Exception) {
                 onNotify("Erase failed: ${e.message ?: "Error"}")
+            } finally {
+                isProcessingAi = false
+            }
+        }
+    }
+
+    fun applyPrivacyBlur() {
+        if (item.isVideo || state.blurStrokes.isEmpty() || isProcessingAi) return
+        scope.launch {
+            isProcessingAi = true
+            processingLabel = if (state.privacyBlurMode == PrivacyBlurMode.PIXELATE) {
+                "Pixelating sensitive areas..."
+            } else {
+                "Blurring sensitive areas..."
+            }
+            try {
+                val baseBitmap = withContext(Dispatchers.IO) {
+                    workingBaseBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+                        ?: HeifConverter.decodeBitmap(context, item.uri)
+                } ?: throw IllegalStateException("Could not decode image")
+                val redacted = withContext(Dispatchers.IO) {
+                    PrivacyBlurRenderer.applyPrivacyStrokes(
+                        source = baseBitmap,
+                        strokes = state.blurStrokes,
+                        mode = state.privacyBlurMode,
+                        strength = state.blurIntensity,
+                    )
+                }
+                if (redacted !== baseBitmap) baseBitmap.recycle()
+
+                bitmapUndoStack.add(workingBaseBitmap)
+                bitmapRedoStack.clear()
+                blurRedoStack.clear()
+                workingBaseBitmap = redacted
+                state = state.copy(blurStrokes = emptyList())
+                onNotify("Privacy redaction applied — hold image to compare")
+            } catch (e: Exception) {
+                onNotify("Blur failed: ${e.message ?: "Error"}")
             } finally {
                 isProcessingAi = false
             }
@@ -548,6 +594,37 @@ fun EditorScreen(
                             )
                         }
 
+                        EditorTool.BLUR -> Modifier.pointerInput(state.activeTool, state.blurBrushWidthFraction) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    activeBlurPoints.clear()
+                                    activeBlurPoints.add(
+                                        Offset((offset.x / size.width).coerceIn(0f, 1f), (offset.y / size.height).coerceIn(0f, 1f))
+                                    )
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    activeBlurPoints.add(
+                                        Offset((change.position.x / size.width).coerceIn(0f, 1f), (change.position.y / size.height).coerceIn(0f, 1f))
+                                    )
+                                },
+                                onDragEnd = {
+                                    if (activeBlurPoints.size >= 2) {
+                                        state = state.copy(
+                                            blurStrokes = state.blurStrokes + EditorStroke(
+                                                points = activeBlurPoints.toList(),
+                                                color = AmoledPalette.Primary,
+                                                alpha = 0.45f,
+                                                strokeWidthFraction = state.blurBrushWidthFraction,
+                                            )
+                                        )
+                                        blurRedoStack.clear()
+                                    }
+                                    activeBlurPoints.clear()
+                                },
+                            )
+                        }
+
                         EditorTool.ERASE -> Modifier.pointerInput(state.activeTool, state.eraseBrushWidthFraction) {
                             detectDragGestures(
                                 onDragStart = { offset ->
@@ -622,6 +699,11 @@ fun EditorScreen(
                             state.strokes.forEach { drawSmoothStroke(it.points, it.color, it.alpha, it.strokeWidthFraction) }
                             if (activeStrokePoints.size >= 2) {
                                 drawSmoothStroke(activeStrokePoints, state.brushColor, state.brushStyle.alpha, state.brushWidthFraction * state.brushStyle.widthMultiplier)
+                            }
+                            val blurPreviewColor = if (state.privacyBlurMode == PrivacyBlurMode.PIXELATE) AmoledPalette.Primary else Color(0xFFB388FF)
+                            state.blurStrokes.forEach { drawSmoothStroke(it.points, blurPreviewColor, 0.55f, it.strokeWidthFraction) }
+                            if (activeBlurPoints.size >= 2) {
+                                drawSmoothStroke(activeBlurPoints, blurPreviewColor, 0.55f, state.blurBrushWidthFraction)
                             }
                             state.eraseStrokes.forEach { drawSmoothStroke(it.points, AmoledPalette.Error, 0.55f, it.strokeWidthFraction) }
                             if (activeErasePoints.size >= 2) {
@@ -741,7 +823,11 @@ fun EditorScreen(
                 label = "editor_dock_panel",
             ) { activeTool ->
                 when (activeTool) {
-                    EditorTool.CROP -> CompactCropDock(state = state, onUpdate = { state = it })
+                    EditorTool.CROP -> CompactCropDock(
+                        state = state,
+                        imageAspect = if (item.width > 0 && item.height > 0) item.width.toFloat() / item.height.toFloat() else 1f,
+                        onUpdate = { state = it },
+                    )
 
                     EditorTool.ADJUST -> CompactAdjustDock(
                         state = state,
@@ -780,6 +866,36 @@ fun EditorScreen(
                         onClear = {
                             drawRedoStack.clear()
                             state = state.copy(strokes = emptyList())
+                        },
+                    )
+
+                    EditorTool.BLUR -> CompactBlurDock(
+                        isVideo = item.isVideo,
+                        state = state,
+                        canUndo = state.blurStrokes.isNotEmpty() || bitmapUndoStack.isNotEmpty(),
+                        canRedo = blurRedoStack.isNotEmpty() || bitmapRedoStack.isNotEmpty(),
+                        onUpdate = { state = it },
+                        onApplyBlur = ::applyPrivacyBlur,
+                        onUndo = {
+                            if (state.blurStrokes.isNotEmpty()) {
+                                blurRedoStack.add(state.blurStrokes.last())
+                                state = state.copy(blurStrokes = state.blurStrokes.dropLast(1))
+                            } else if (bitmapUndoStack.isNotEmpty()) {
+                                bitmapRedoStack.add(workingBaseBitmap)
+                                workingBaseBitmap = bitmapUndoStack.removeAt(bitmapUndoStack.lastIndex)
+                            }
+                        },
+                        onRedo = {
+                            if (blurRedoStack.isNotEmpty()) {
+                                state = state.copy(blurStrokes = state.blurStrokes + blurRedoStack.removeAt(blurRedoStack.lastIndex))
+                            } else if (bitmapRedoStack.isNotEmpty()) {
+                                bitmapUndoStack.add(workingBaseBitmap)
+                                workingBaseBitmap = bitmapRedoStack.removeAt(bitmapRedoStack.lastIndex)
+                            }
+                        },
+                        onClear = {
+                            blurRedoStack.clear()
+                            state = state.copy(blurStrokes = emptyList())
                         },
                     )
 
@@ -839,10 +955,10 @@ fun EditorScreen(
                 }
             }
 
-            // Sleek 7-tool bottom dock with crisp icons & active accent border
+            // Sleek 8-tool bottom dock with crisp icons & active accent border
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 EditorTool.entries.forEach { tool ->
                     val selected = state.activeTool == tool
@@ -851,6 +967,7 @@ fun EditorScreen(
                         EditorTool.ADJUST -> Icons.Outlined.Tune
                         EditorTool.TEXT -> Icons.Outlined.TextFields
                         EditorTool.DRAW -> Icons.Outlined.Brush
+                        EditorTool.BLUR -> Icons.Outlined.BlurOn
                         EditorTool.ERASE -> Icons.Outlined.AutoFixHigh
                         EditorTool.TRIM -> Icons.Outlined.ContentCut
                         EditorTool.AI -> Icons.Outlined.AutoAwesome
@@ -858,15 +975,15 @@ fun EditorScreen(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .background(if (selected) AmoledPalette.Primary.copy(alpha = 0.16f) else Color.Transparent)
                             .border(
                                 width = 1.dp,
                                 color = if (selected) AmoledPalette.Primary.copy(alpha = 0.55f) else Color.Transparent,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(10.dp),
                             )
                             .clickable { state = state.copy(activeTool = tool) }
-                            .padding(vertical = 7.dp),
+                            .padding(vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
@@ -874,11 +991,11 @@ fun EditorScreen(
                             imageVector = icon,
                             contentDescription = tool.label,
                             tint = if (selected) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                         Text(
                             text = tool.label,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                             color = if (selected) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
                             maxLines = 1,
                         )
@@ -1236,7 +1353,11 @@ private fun AiActionChip(
 }
 
 @Composable
-private fun CompactCropDock(state: EditorState, onUpdate: (EditorState) -> Unit) {
+private fun CompactCropDock(
+    state: EditorState,
+    imageAspect: Float,
+    onUpdate: (EditorState) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1252,13 +1373,7 @@ private fun CompactCropDock(state: EditorState, onUpdate: (EditorState) -> Unit)
                         .clip(CircleShape)
                         .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
                         .clickable {
-                            val bounds = when (preset) {
-                                CropPreset.FREE -> listOf(0f, 0f, 1f, 1f)
-                                CropPreset.SQUARE -> listOf(0.1f, 0.1f, 0.9f, 0.9f)
-                                CropPreset.FOUR_THREE -> listOf(0.05f, 0.15f, 0.95f, 0.85f)
-                                CropPreset.THREE_FOUR -> listOf(0.15f, 0.05f, 0.85f, 0.95f)
-                                CropPreset.WIDE -> listOf(0.02f, 0.25f, 0.98f, 0.75f)
-                            }
+                            val bounds = CropBoundsMath.centeredCropForAspect(preset.ratio, imageAspect)
                             onUpdate(state.copy(cropPreset = preset, cropLeft = bounds[0], cropTop = bounds[1], cropRight = bounds[2], cropBottom = bounds[3]))
                         }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1409,6 +1524,100 @@ private fun CompactDrawDock(
                     .padding(horizontal = 12.dp, vertical = 9.dp),
             ) {
                 Text(if (isCloudConfigured) "BYOK" else "Render", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactBlurDock(
+    isVideo: Boolean,
+    state: EditorState,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onUpdate: (EditorState) -> Unit,
+    onApplyBlur: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClear: () -> Unit,
+) {
+    if (isVideo) {
+        Text("Privacy Blur works on photos. Use Frame PNG in Viewer to blur a frame.", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PrivacyBlurMode.entries.forEach { mode ->
+                    val selected = state.privacyBlurMode == mode
+                    Text(
+                        text = mode.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                            .clickable { onUpdate(state.copy(privacyBlurMode = mode)) }
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", tint = if (canUndo) AmoledPalette.OnSurface else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
+                }
+                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo", tint = if (canRedo) AmoledPalette.OnSurface else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
+                }
+                IconButton(onClick = onClear, enabled = state.blurStrokes.isNotEmpty(), modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear", tint = if (state.blurStrokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Size", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurfaceVariant)
+            Slider(
+                value = state.blurBrushWidthFraction,
+                onValueChange = { onUpdate(state.copy(blurBrushWidthFraction = it)) },
+                valueRange = 0.025f..0.11f,
+                colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh),
+                modifier = Modifier.weight(1f).height(26.dp),
+            )
+            Text("Power", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurfaceVariant)
+            Slider(
+                value = state.blurIntensity,
+                onValueChange = { onUpdate(state.copy(blurIntensity = it)) },
+                valueRange = 0.2f..1f,
+                colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh),
+                modifier = Modifier.weight(0.8f).height(26.dp),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Brush faces, plates, or text to redact",
+                style = MaterialTheme.typography.bodySmall,
+                color = AmoledPalette.OnSurfaceVariant,
+            )
+            Button(
+                onClick = onApplyBlur,
+                enabled = state.blurStrokes.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                Text(" Apply", style = MaterialTheme.typography.labelMedium)
             }
         }
     }

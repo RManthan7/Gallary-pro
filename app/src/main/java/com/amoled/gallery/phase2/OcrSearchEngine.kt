@@ -113,6 +113,7 @@ class OcrSearchEngine(private val context: Context) {
                 persistIndex(existing)
                 Phase2Result.Success(withText)
             } catch (ce: CancellationException) {
+                runCatching { persistIndex(_index.value) }
                 _progress.value = _progress.value.copy(isRunning = false)
                 throw ce
             } catch (e: Exception) {

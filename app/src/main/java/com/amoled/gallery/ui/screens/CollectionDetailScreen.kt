@@ -57,6 +57,7 @@ fun CollectionDetailScreen(
     onMoveItemFromPerson: ((sourceClusterId: String, targetClusterId: String?, item: MediaItem) -> Unit)? = null,
     onRestoreAll: () -> Unit,
     onEmptyTrash: () -> Unit,
+    trashRetentionDays: Int = 30,
     modifier: Modifier = Modifier,
 ) {
     val isTrash = detail.smartType == SmartCollectionType.TRASH
@@ -136,7 +137,7 @@ fun CollectionDetailScreen(
             EmptyGalleryState(
                 title = "Nothing in ${detail.title}",
                 description = if (isTrash) {
-                    "Items moved to Trash stay here for 30 days before clearing."
+                    "Items moved to Trash stay here for $trashRetentionDays days before clearing."
                 } else {
                     "No media matched this collection yet."
                 },

@@ -1,5 +1,6 @@
 package com.amoled.gallery
 
+import android.app.Activity
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -10,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -51,6 +53,7 @@ import com.amoled.gallery.data.StartupTab
 import com.amoled.gallery.ui.BackOutcome
 import com.amoled.gallery.ui.GalleryDestination
 import com.amoled.gallery.ui.GalleryViewModel
+import com.amoled.gallery.ui.components.BatchRenameDialog
 import com.amoled.gallery.ui.components.FloatingBottomNav
 import com.amoled.gallery.ui.components.GalleryShellHeader
 import com.amoled.gallery.ui.components.MultiSelectActionBar
@@ -93,11 +96,31 @@ private fun GalleryRoot(
     var showVerifyPinDialog by remember { mutableStateOf(false) }
     var showSetupPinDialog by remember { mutableStateOf(false) }
     var showDiscardEditorDialog by remember { mutableStateOf(false) }
+    var showBatchRenameDialog by remember { mutableStateOf(false) }
+    var pendingRenamePrefix by remember { mutableStateOf<String?>(null) }
+    var pendingRenameUris by remember { mutableStateOf<List<String>>(emptyList()) }
     var editorHasUnsavedChanges by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
+    val renamePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        val prefix = pendingRenamePrefix
+        val uris = pendingRenameUris
+        pendingRenamePrefix = null
+        pendingRenameUris = emptyList()
+        if (res.resultCode == Activity.RESULT_OK && prefix != null && uris.isNotEmpty()) {
+            vm.retryBatchRename(uris, prefix) { _, _, _ ->
+                vm.emitMessage("Rename permission denied")
+            }
+        } else {
+            vm.emitMessage("Batch rename cancelled")
+        }
+    }
+
     fun handleBackAction() {
         when {
+            showBatchRenameDialog -> showBatchRenameDialog = false
             showVerifyPinDialog -> showVerifyPinDialog = false
             showSetupPinDialog -> showSetupPinDialog = false
             showDiscardEditorDialog -> showDiscardEditorDialog = false
@@ -222,9 +245,11 @@ private fun GalleryRoot(
                         items = viewerItems,
                         initialItemUri = dest.currentItemUri,
                         onBack = ::handleBackAction,
-                        onEdit = { item -> vm.openEditor(item) },
-                        onShare = { item -> vm.shareItems(listOf(item)) },
+                        onEdit = { item, tool -> vm.openEditor(item, tool) },
+                        onShare = { item, strip -> vm.shareItems(listOf(item), forceStripMetadata = strip) },
                         onDelete = { item -> vm.moveItemToTrashFromViewer(item) },
+                        onFrameCaptured = { vm.refreshMediaDelta() },
+                        onNotify = vm::emitMessage,
                         onCurrentItemChanged = vm::updateViewerCurrentItem,
                     )
                 }
@@ -233,6 +258,7 @@ private fun GalleryRoot(
                     EditorScreen(
                         item = dest.item,
                         convertHeifToJpeg = state.settings.convertHeifToJpeg,
+                        initialTool = dest.initialTool,
                         ocrText = vm.ocrTextFor(dest.item.uriString),
                         sketchCloudEndpoint = state.settings.sketchCloudEndpoint,
                         sketchCloudApiKey = state.settings.sketchCloudApiKey,
@@ -285,12 +311,14 @@ private fun GalleryRoot(
                         onReIndexFacesNow = vm::reIndexFacesNow,
                         onClearFaceIndex = vm::clearFaceClusters,
                         onScanOcrNow = vm::scanOcrNow,
+                        onCancelOcrScan = vm::cancelOcrScan,
                         onClearOcrIndex = vm::clearOcrIndex,
                         onOpenCleaner = vm::openCleaner,
                         onSaveSketchCloudConfig = vm::saveSketchCloudConfig,
                         onGridColumnsChange = vm::setGridColumns,
                         onDefaultStartupTabChange = vm::setDefaultStartupTab,
                         onCacheLimitChange = vm::setCacheLimitGb,
+                        onTrashRetentionDaysChange = vm::setTrashRetentionDays,
                         onClearCache = vm::clearCache,
                     )
                 }
@@ -306,6 +334,7 @@ private fun GalleryRoot(
                         selectedUris = state.selectedUris,
                         selectMode = state.selectMode,
                         allPeopleClusters = state.faceClusters,
+                        trashRetentionDays = state.settings.trashRetentionDays,
                         onBack = ::handleBackAction,
                         onTapItem = { item -> vm.onTileTapped(item, detailItems) },
                         onLongPressItem = vm::onTileLongPressed,
@@ -326,9 +355,16 @@ private fun GalleryRoot(
                             },
                             searchOpen = state.searchOpen,
                             searchQuery = state.searchQuery,
+                            searchFilters = state.searchFilters,
+                            searchResultCount = state.filteredPhotos.size,
+                            activeAlbumFilterName = state.activeAlbumFilterName,
                             selectMode = state.selectMode,
                             onToggleSearch = vm::toggleSearch,
                             onSearchQueryChange = vm::updateSearchQuery,
+                            onSearchMediaTypeChange = vm::setSearchMediaType,
+                            onSearchDateRangeChange = vm::setSearchDateRange,
+                            onClearAlbumFilter = { vm.setSearchBucketId(null) },
+                            onClearSearchFilters = vm::clearSearchFilters,
                             onToggleSelectMode = vm::toggleSelectMode,
                             onOpenSettings = vm::openSettings,
                             ocrIndexedCount = state.ocrIndexedCount,
@@ -390,8 +426,9 @@ private fun GalleryRoot(
                             selectedCount = state.selectedUris.size,
                             canEditSingle = singleSelected != null,
                             onSelectAll = { vm.selectAll(state.filteredPhotos) },
+                            onRename = { showBatchRenameDialog = true },
                             onShare = vm::shareSelected,
-                            onEdit = { singleSelected?.let(vm::openEditor) },
+                            onEdit = { singleSelected?.let { vm.openEditor(it) } },
                             onTrash = vm::moveSelectedToTrash,
                             onClear = vm::clearSelection,
                             modifier = Modifier.align(Alignment.BottomCenter),
@@ -408,6 +445,22 @@ private fun GalleryRoot(
             }
             }
         }
+    }
+
+    if (showBatchRenameDialog) {
+        val selectedItems = remember(state.selectedUris, state.allMedia) { vm.selectedMediaItems() }
+        BatchRenameDialog(
+            items = selectedItems,
+            onDismiss = { showBatchRenameDialog = false },
+            onConfirm = { prefix ->
+                showBatchRenameDialog = false
+                vm.batchRenameSelected(prefix) { sender, retryPrefix, uris ->
+                    pendingRenamePrefix = retryPrefix
+                    pendingRenameUris = uris
+                    renamePermissionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                }
+            },
+        )
     }
 
     if (showDiscardEditorDialog) {

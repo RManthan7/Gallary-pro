@@ -83,11 +83,25 @@ object MediaEditorExporter {
         overrideBaseBitmap: Bitmap? = null,
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
-            val source = if (overrideBaseBitmap != null) {
+            val rawSource = if (overrideBaseBitmap != null) {
                 overrideBaseBitmap.copy(Bitmap.Config.ARGB_8888, true)
             } else {
                 HeifConverter.decodeBitmap(context, item.uri)
                     ?: throw IllegalStateException("Could not decode image for export")
+            }
+
+            // 0. Bake any pending Privacy Blur / Pixelate strokes before crop/export
+            val source = if (state.blurStrokes.isNotEmpty()) {
+                val redacted = PrivacyBlurRenderer.applyPrivacyStrokes(
+                    source = rawSource,
+                    strokes = state.blurStrokes,
+                    mode = state.privacyBlurMode,
+                    strength = state.blurIntensity,
+                )
+                if (redacted !== rawSource) rawSource.recycle()
+                redacted
+            } else {
+                rawSource
             }
 
             // 1. Apply crop in normalized coordinates

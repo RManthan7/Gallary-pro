@@ -7,24 +7,33 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 /**
  * Queries photos and videos directly from Android MediaStore with zero heavy indexing.
+ * Supports progressive initial load and fast incremental delta refresh so new files
+ * appear immediately with minimal memory churn on mid/low-RAM devices.
  */
 class MediaStoreRepository(private val context: Context) {
+
+    @Volatile
+    private var lastSyncEpochSec: Long = 0L
 
     suspend fun loadAllMedia(): List<MediaItem> = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val items = ArrayList<MediaItem>(512)
-        items.addAll(queryCollection(resolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false))
-        items.addAll(queryCollection(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true))
+        items.addAll(queryCollection(resolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false, minModifiedSec = 0L))
+        coroutineContext.ensureActive()
+        items.addAll(queryCollection(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true, minModifiedSec = 0L))
         items.sortByDescending { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+        lastSyncEpochSec = items.maxOfOrNull { maxOf(it.dateAddedSec, it.dateModifiedSec) } ?: lastSyncEpochSec
         items
     }
 
@@ -37,6 +46,7 @@ class MediaStoreRepository(private val context: Context) {
         onBatch: (List<MediaItem>) -> Unit,
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val all = loadAllMedia()
+        coroutineContext.ensureActive()
         if (all.size <= initialBatchSize) {
             onBatch(all)
         } else {
@@ -46,10 +56,77 @@ class MediaStoreRepository(private val context: Context) {
         all
     }
 
+    /**
+     * Incremental delta refresh against [existingItems]: queries only items added/modified
+     * since the previous sync (with a 2-second safety overlap) and drops deleted URIs via
+     * an ID-only projection. Avoids re-allocating unchanged [MediaItem] rows.
+     */
+    suspend fun refreshDelta(existingItems: List<MediaItem>): List<MediaItem> = withContext(Dispatchers.IO) {
+        if (existingItems.isEmpty() || lastSyncEpochSec <= 0L) {
+            return@withContext loadAllMedia()
+        }
+        val resolver = context.contentResolver
+        val sinceSec = (lastSyncEpochSec - 2L).coerceAtLeast(0L)
+
+        val changedImages = queryCollection(resolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false, minModifiedSec = sinceSec)
+        coroutineContext.ensureActive()
+        val changedVideos = queryCollection(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true, minModifiedSec = sinceSec)
+        coroutineContext.ensureActive()
+
+        val existingIds = HashSet<String>(existingItems.size + changedImages.size + changedVideos.size)
+        collectUriIds(resolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, existingIds)
+        coroutineContext.ensureActive()
+        collectUriIds(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, existingIds)
+
+        val merged = LinkedHashMap<String, MediaItem>(existingItems.size + changedImages.size + changedVideos.size)
+        for (item in existingItems) {
+            if (existingIds.contains(item.uriString)) {
+                merged[item.uriString] = item
+            }
+        }
+        for (item in changedImages) {
+            merged[item.uriString] = item
+        }
+        for (item in changedVideos) {
+            merged[item.uriString] = item
+        }
+
+        val result = merged.values.sortedByDescending { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+        lastSyncEpochSec = result.maxOfOrNull { maxOf(it.dateAddedSec, it.dateModifiedSec) } ?: lastSyncEpochSec
+        result
+    }
+
+    private fun collectUriIds(
+        resolver: ContentResolver,
+        collectionUri: android.net.Uri,
+        out: MutableSet<String>,
+    ) {
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val cursor = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val args = Bundle().apply {
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                }
+                resolver.query(collectionUri, projection, args, null)
+            } else {
+                resolver.query(collectionUri, projection, null, null, null)
+            }
+        } catch (_: SecurityException) {
+            null
+        }
+        cursor?.use { c ->
+            val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            while (c.moveToNext()) {
+                out.add(ContentUris.withAppendedId(collectionUri, c.getLong(idIdx)).toString())
+            }
+        }
+    }
+
     private fun queryCollection(
         resolver: ContentResolver,
         collectionUri: android.net.Uri,
         isVideo: Boolean,
+        minModifiedSec: Long,
     ): List<MediaItem> {
         val results = mutableListOf<MediaItem>()
         val projection = buildList {
@@ -74,6 +151,13 @@ class MediaStoreRepository(private val context: Context) {
             }
         }.toTypedArray()
 
+        val selection = if (minModifiedSec > 0L) {
+            "${MediaStore.MediaColumns.DATE_MODIFIED} >= ? OR ${MediaStore.MediaColumns.DATE_ADDED} >= ?"
+        } else null
+        val selectionArgs = if (minModifiedSec > 0L) {
+            arrayOf(minModifiedSec.toString(), minModifiedSec.toString())
+        } else null
+
         val cursor = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val queryArgs = Bundle().apply {
@@ -82,14 +166,18 @@ class MediaStoreRepository(private val context: Context) {
                         "${MediaStore.MediaColumns.DATE_ADDED} DESC"
                     )
                     putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                    if (selection != null && selectionArgs != null) {
+                        putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                        putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    }
                 }
                 resolver.query(collectionUri, projection, queryArgs, null)
             } else {
                 resolver.query(
                     collectionUri,
                     projection,
-                    null,
-                    null,
+                    selection,
+                    selectionArgs,
                     "${MediaStore.MediaColumns.DATE_ADDED} DESC"
                 )
             }

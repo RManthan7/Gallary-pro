@@ -1,7 +1,11 @@
 package com.amoled.gallery.ui
 
 import android.app.Application
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.amoled.gallery.GalleryApp
@@ -15,6 +19,10 @@ import com.amoled.gallery.data.MediaDateGroup
 import com.amoled.gallery.data.MediaFilter
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.data.MediaStoreRepository
+import com.amoled.gallery.data.SearchDateRange
+import com.amoled.gallery.data.SearchFilterEngine
+import com.amoled.gallery.data.SearchFilterState
+import com.amoled.gallery.data.SearchMediaType
 import com.amoled.gallery.data.SmartCollectionSummary
 import com.amoled.gallery.data.SmartCollectionType
 import com.amoled.gallery.data.SmartCollectionsEngine
@@ -28,10 +36,14 @@ import com.amoled.gallery.phase2.FaceScanProgress
 import com.amoled.gallery.phase2.OcrScanProgress
 import com.amoled.gallery.phase2.Phase2Registry
 import com.amoled.gallery.phase2.Phase2Result
+import com.amoled.gallery.ui.editor.EditorTool
+import com.amoled.gallery.util.BatchRenameOutcome
 import com.amoled.gallery.util.CacheManager
+import com.amoled.gallery.util.MediaRenameHelper
 import com.amoled.gallery.util.SecureShareHelper
 import com.amoled.gallery.util.VaultSecurityHelper
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -51,7 +63,7 @@ sealed interface GalleryDestination {
         val currentItemUri: String = initialItemUri,
         val itemUris: List<String> = listOf(initialItemUri),
     ) : GalleryDestination
-    data class Editor(val item: MediaItem) : GalleryDestination
+    data class Editor(val item: MediaItem, val initialTool: EditorTool? = null) : GalleryDestination
     data object Settings : GalleryDestination
     data object Cleaner : GalleryDestination
     data class CollectionDetail(
@@ -81,6 +93,8 @@ data class GalleryUiState(
     val filter: MediaFilter = MediaFilter.ALL,
     val searchOpen: Boolean = false,
     val searchQuery: String = "",
+    val searchFilters: SearchFilterState = SearchFilterState(),
+    val activeAlbumFilterName: String? = null,
     val selectMode: Boolean = false,
     val selectedUris: Set<String> = emptySet(),
     val othersDrawerExpanded: Boolean = true,
@@ -132,7 +146,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _filter = MutableStateFlow(MediaFilter.ALL)
     private val _searchOpen = MutableStateFlow(false)
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchFilters = MutableStateFlow(SearchFilterState())
     private val _selectMode = MutableStateFlow(false)
     private val _selectedUris = MutableStateFlow<Set<String>>(emptySet())
     private val _othersExpanded = MutableStateFlow(true)
@@ -143,6 +157,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private var faceScanJob: Job? = null
     private var ocrScanJob: Job? = null
     private var cleanerScanJob: Job? = null
+    private var deltaRefreshJob: Job? = null
+    private var mediaObserverRegistered = false
+
+    private val mediaContentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            scheduleDeltaRefresh()
+        }
+    }
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages = _messages.asSharedFlow()
@@ -173,9 +195,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _destination,
         _filter,
         _searchOpen,
-        _searchQuery,
-    ) { tab, dest, filter, searchOpen, query ->
-        NavSnapshot(tab, dest, filter, searchOpen, query)
+        _searchFilters,
+    ) { tab, dest, filter, searchOpen, filters ->
+        NavSnapshot(tab, dest, filter, searchOpen, filters)
     }
 
     private val interactionState = combine(
@@ -218,18 +240,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 (!currentSettings.hiddenAlbumIds.contains(item.bucketId) || showHidden)
         }
 
-        val query = nav.searchQuery.trim().lowercase()
-        val matchesQuery: (MediaItem) -> Boolean = { item ->
-            query.isEmpty() ||
-                item.displayName.lowercase().contains(query) ||
-                item.bucketName.lowercase().contains(query) ||
-                item.mimeType.lowercase().contains(query) ||
-                item.badgeLabel.lowercase().contains(query) ||
-                (ai.ocrMap[item.uriString]?.contains(query) == true)
-        }
-
+        val query = nav.searchFilters.query.trim().lowercase()
         val filteredPhotos = visibleMedia.filter { item ->
-            (nav.filter == MediaFilter.ALL || item.isCameraItem) && matchesQuery(item)
+            (nav.filter == MediaFilter.ALL || item.isCameraItem) &&
+                SearchFilterEngine.matches(
+                    item = item,
+                    filters = nav.searchFilters,
+                    ocrLowerText = ai.ocrMap[item.uriString].orEmpty(),
+                )
         }
 
         val groupedAlbums = allMedia
@@ -254,6 +272,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             .sortedByDescending { it.latestDateSec }
 
+        val activeAlbumName = nav.searchFilters.bucketId?.let { id ->
+            allMedia.firstOrNull { it.bucketId == id }?.bucketName
+        }
+
         val nonHiddenAlbums = groupedAlbums.filterNot { it.isHidden }
         val hiddenAlbums = if (showHidden) groupedAlbums.filter { it.isHidden } else emptyList()
         val classifiedAlbums = AlbumGroupingPolicy.classify(
@@ -274,7 +296,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             destination = nav.destination,
             filter = nav.filter,
             searchOpen = nav.searchOpen,
-            searchQuery = nav.searchQuery,
+            searchQuery = nav.searchFilters.query,
+            searchFilters = nav.searchFilters,
+            activeAlbumFilterName = activeAlbumName,
             selectMode = interaction.selectMode,
             selectedUris = interaction.selectedUris,
             othersDrawerExpanded = interaction.othersExpanded,
@@ -312,6 +336,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (!loaded.autoGroupFacesAndHdP2) {
                     cancelFaceScan()
                 }
+                // Auto-prune expired soft-trash entries honoring configured retention (7/15/30 days)
+                val expired = SmartCollectionsEngine.expiredTrashUris(loaded)
+                if (expired.isNotEmpty()) {
+                    settingsRepo.restoreItemsFromTrash(expired)
+                }
                 val maxBytes = (loaded.cacheLimitGb * 1024f * 1024f * 1024f).toLong()
                 val remaining = CacheManager.enforceLimit(app, maxBytes)
                 _cacheSizeLabel.value = CacheManager.formatBytes(remaining)
@@ -320,9 +349,38 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         refreshCacheSize()
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        if (mediaObserverRegistered) {
+            runCatching { app.contentResolver.unregisterContentObserver(mediaContentObserver) }
+            mediaObserverRegistered = false
+        }
+    }
+
+    private fun registerMediaObserverIfNeeded() {
+        if (mediaObserverRegistered) return
+        runCatching {
+            app.contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaContentObserver)
+            app.contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaContentObserver)
+            mediaObserverRegistered = true
+        }
+    }
+
+    private fun scheduleDeltaRefresh() {
+        if (!_hasPermission.value) return
+        deltaRefreshJob?.cancel()
+        deltaRefreshJob = viewModelScope.launch {
+            delay(450L)
+            refreshMediaDelta()
+        }
+    }
+
     fun onPermissionResult(granted: Boolean) {
         _hasPermission.value = granted
-        if (granted) refreshMedia()
+        if (granted) {
+            registerMediaObserverIfNeeded()
+            refreshMedia()
+        }
     }
 
     fun refreshMedia() {
@@ -334,6 +392,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             _isLoading.value = false
             if (settings.value.autoGroupFacesAndHdP2) {
                 triggerFaceScan(fullList, silent = true, forceReIndex = false)
+            }
+        }
+    }
+
+    fun refreshMediaDelta() {
+        viewModelScope.launch {
+            val current = _allMedia.value
+            val updated = mediaRepo.refreshDelta(current)
+            if (updated !== current) {
+                _allMedia.value = updated
             }
         }
     }
@@ -358,9 +426,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun openSettings() = pushDestination(GalleryDestination.Settings)
     fun openCleaner() = pushDestination(GalleryDestination.Cleaner)
 
-    fun openEditor(item: MediaItem) {
+    fun openEditor(item: MediaItem, initialTool: EditorTool? = null) {
         clearSelection()
-        pushDestination(GalleryDestination.Editor(item))
+        pushDestination(GalleryDestination.Editor(item, initialTool))
     }
 
     fun openViewer(item: MediaItem, contextItems: List<MediaItem>) {
@@ -484,15 +552,33 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun toggleSearch() {
         val next = !_searchOpen.value
         _searchOpen.value = next
-        if (!next) _searchQuery.value = ""
+        if (!next) _searchFilters.value = SearchFilterState()
     }
 
     fun closeSearch() {
         _searchOpen.value = false
-        _searchQuery.value = ""
+        _searchFilters.value = SearchFilterState()
     }
 
-    fun updateSearchQuery(query: String) { _searchQuery.value = query }
+    fun updateSearchQuery(query: String) {
+        _searchFilters.value = _searchFilters.value.copy(query = query)
+    }
+
+    fun setSearchMediaType(mediaType: SearchMediaType) {
+        _searchFilters.value = _searchFilters.value.copy(mediaType = mediaType)
+    }
+
+    fun setSearchDateRange(dateRange: SearchDateRange) {
+        _searchFilters.value = _searchFilters.value.copy(dateRange = dateRange)
+    }
+
+    fun setSearchBucketId(bucketId: String?) {
+        _searchFilters.value = _searchFilters.value.copy(bucketId = bucketId)
+    }
+
+    fun clearSearchFilters() {
+        _searchFilters.value = SearchFilterState()
+    }
 
     fun toggleSelectMode() {
         val next = !_selectMode.value
@@ -617,18 +703,67 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         shareItems(items)
     }
 
-    fun shareItems(items: List<MediaItem>) {
+    fun shareItems(items: List<MediaItem>, forceStripMetadata: Boolean? = null) {
         if (items.isEmpty()) return
         val currentSettings = settings.value
         viewModelScope.launch {
             val result = SecureShareHelper.launchShare(
                 context = app,
                 items = items,
-                stripMetadata = currentSettings.secureSharingEnabled,
+                stripMetadata = forceStripMetadata ?: currentSettings.secureSharingEnabled,
                 convertHeif = currentSettings.convertHeifToJpeg,
             )
             result.onFailure { err -> emitMessage("Share failed: ${err.message ?: "Unknown error"}") }
                 .onSuccess { refreshCacheSize() }
+        }
+    }
+
+    fun selectedMediaItems(): List<MediaItem> {
+        val keys = _selectedUris.value
+        return _allMedia.value.filter { keys.contains(it.uriString) }
+    }
+
+    fun batchRenameSelected(
+        prefix: String,
+        onNeedsPermission: (android.content.IntentSender, String, List<String>) -> Unit,
+    ) {
+        val items = selectedMediaItems()
+        if (items.isEmpty()) return
+        performBatchRename(items, prefix, onNeedsPermission)
+    }
+
+    fun retryBatchRename(
+        uris: List<String>,
+        prefix: String,
+        onNeedsPermission: (android.content.IntentSender, String, List<String>) -> Unit,
+    ) {
+        val lookup = _allMedia.value.associateBy { it.uriString }
+        val items = uris.mapNotNull { lookup[it] }
+        if (items.isEmpty()) return
+        performBatchRename(items, prefix, onNeedsPermission)
+    }
+
+    private fun performBatchRename(
+        items: List<MediaItem>,
+        prefix: String,
+        onNeedsPermission: (android.content.IntentSender, String, List<String>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            when (val outcome = MediaRenameHelper.renameBatch(app, items, prefix)) {
+                is BatchRenameOutcome.Renamed -> {
+                    clearSelection()
+                    refreshMediaDelta()
+                    val msg = if (outcome.failedCount > 0) {
+                        "Renamed ${outcome.count} item(s) (${outcome.failedCount} skipped)"
+                    } else {
+                        "Renamed ${outcome.count} item(s)"
+                    }
+                    emitMessage(msg)
+                }
+                is BatchRenameOutcome.NeedsPermission -> {
+                    onNeedsPermission(outcome.intentSender, outcome.prefix, outcome.uris)
+                }
+            }
         }
     }
 
@@ -815,6 +950,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun cancelOcrScan() {
+        ocrScanJob?.cancel()
+        ocrScanJob = null
+        emitMessage("OCR indexing paused — progress saved")
+    }
+
     fun clearOcrIndex() {
         viewModelScope.launch {
             ocrScanJob?.cancel()
@@ -847,6 +988,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setGridColumns(columns: Int) = viewModelScope.launch { settingsRepo.setGridColumns(columns) }
     fun setDefaultStartupTab(tab: StartupTab) = viewModelScope.launch { settingsRepo.setDefaultStartupTab(tab) }
     fun setCacheLimitGb(limitGb: Float) = viewModelScope.launch { settingsRepo.setCacheLimitGb(limitGb) }
+    fun setTrashRetentionDays(days: Int) = viewModelScope.launch {
+        settingsRepo.setTrashRetentionDays(days)
+        emitMessage("Trash retention set to $days days")
+    }
     fun setAccentHex(hex: String) = viewModelScope.launch {
         val normalized = com.amoled.gallery.ui.theme.AccentPresets.normalizeHex(hex)
         settingsRepo.setAccentHex(normalized)
@@ -899,7 +1044,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun onMediaExported(newUri: Uri) {
         emitMessage("Saved copy to Gallary")
-        refreshMedia()
+        refreshMediaDelta()
     }
 
     private data class MediaSnapshot(
@@ -914,7 +1059,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val destination: GalleryDestination,
         val filter: MediaFilter,
         val searchOpen: Boolean,
-        val searchQuery: String,
+        val searchFilters: SearchFilterState,
     )
 
     private data class InteractionSnapshot(

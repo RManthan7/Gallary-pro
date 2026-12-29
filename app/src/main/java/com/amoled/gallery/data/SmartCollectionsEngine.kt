@@ -13,6 +13,17 @@ import java.util.concurrent.TimeUnit
 object SmartCollectionsEngine {
 
     const val TRASH_RETENTION_DAYS = 30L
+    val TRASH_RETENTION_OPTIONS = listOf(7, 15, 30)
+
+    fun retentionDays(settings: GallerySettings): Long =
+        settings.trashRetentionDays.takeIf { it in TRASH_RETENTION_OPTIONS }?.toLong() ?: TRASH_RETENTION_DAYS
+
+    fun expiredTrashUris(settings: GallerySettings, nowMs: Long = System.currentTimeMillis()): List<String> {
+        val maxAgeMs = TimeUnit.DAYS.toMillis(retentionDays(settings))
+        return settings.galleryTrashEntries.entries
+            .filter { (_, trashedAtMs) -> (nowMs - trashedAtMs) >= maxAgeMs }
+            .map { it.key }
+    }
 
     fun itemsForSmartCollection(
         type: SmartCollectionType,
@@ -47,14 +58,15 @@ object SmartCollectionsEngine {
         settings: GallerySettings,
     ): List<SmartCollectionSummary> {
         val nowMs = System.currentTimeMillis()
+        val retention = retentionDays(settings)
         return SmartCollectionType.entries.map { type ->
             val items = itemsForSmartCollection(type, allMedia, settings)
             val trailingBadge = if (type == SmartCollectionType.TRASH && items.isNotEmpty()) {
                 val oldestMs = items.minOfOrNull { item ->
-                    settings.galleryTrashEntries[item.uri.toString()] ?: nowMs
+                    settings.galleryTrashEntries[item.uriString] ?: nowMs
                 } ?: nowMs
                 val elapsedDays = TimeUnit.MILLISECONDS.toDays((nowMs - oldestMs).coerceAtLeast(0L))
-                val daysLeft = (TRASH_RETENTION_DAYS - elapsedDays).coerceIn(0L, TRASH_RETENTION_DAYS)
+                val daysLeft = (retention - elapsedDays).coerceIn(0L, retention)
                 "${items.size} · ${daysLeft}d"
             } else {
                 items.size.toString()

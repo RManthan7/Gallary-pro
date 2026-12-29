@@ -36,6 +36,7 @@ class SettingsRepository(private val context: Context) {
         val STARTUP_TAB = stringPreferencesKey("default_startup_tab")
         val CACHE_LIMIT_GB = floatPreferencesKey("cache_limit_gb")
         val ACCENT_HEX = stringPreferencesKey("accent_hex")
+        val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
 
         val PINNED_ALBUMS = stringSetPreferencesKey("pinned_album_ids")
         val OTHERS_ALBUMS = stringSetPreferencesKey("others_album_ids")
@@ -80,6 +81,9 @@ class SettingsRepository(private val context: Context) {
             defaultStartupTab = StartupTab.fromRoute(prefs[Keys.STARTUP_TAB] ?: StartupTab.PHOTOS.route),
             cacheLimitGb = prefs[Keys.CACHE_LIMIT_GB] ?: 2.0f,
             accentHex = prefs[Keys.ACCENT_HEX] ?: "#00F0FF",
+            trashRetentionDays = (prefs[Keys.TRASH_RETENTION_DAYS] ?: 30).let {
+                if (it in SmartCollectionsEngine.TRASH_RETENTION_OPTIONS) it else 30
+            },
             pinnedAlbumIds = prefs[Keys.PINNED_ALBUMS].orEmpty(),
             othersAlbumIds = prefs[Keys.OTHERS_ALBUMS].orEmpty(),
             explicitOutsideOthersAlbumIds = prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS].orEmpty(),
@@ -103,6 +107,9 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDefaultStartupTab(tab: StartupTab) = update { it[Keys.STARTUP_TAB] = tab.route }
     suspend fun setCacheLimitGb(limitGb: Float) = update { it[Keys.CACHE_LIMIT_GB] = limitGb.coerceIn(0.5f, 8.0f) }
     suspend fun setAccentHex(hex: String) = update { it[Keys.ACCENT_HEX] = hex.trim().uppercase() }
+    suspend fun setTrashRetentionDays(days: Int) = update {
+        it[Keys.TRASH_RETENTION_DAYS] = if (days in SmartCollectionsEngine.TRASH_RETENTION_OPTIONS) days else 30
+    }
 
     suspend fun toggleAlbumPinned(bucketId: String) = update { prefs ->
         val current = prefs[Keys.PINNED_ALBUMS].orEmpty().toMutableSet()

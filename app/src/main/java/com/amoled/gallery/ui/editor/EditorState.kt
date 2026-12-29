@@ -9,9 +9,15 @@ enum class EditorTool(val label: String) {
     ADJUST("Adjust"),
     TEXT("Text"),
     DRAW("Draw"),
+    BLUR("Blur"),
     ERASE("Erase"),
     TRIM("Trim"),
     AI("AI"),
+}
+
+enum class PrivacyBlurMode(val label: String) {
+    PIXELATE("Pixelate"),
+    BLUR("Blur"),
 }
 
 enum class AdjustParam(val label: String, val range: ClosedFloatingPointRange<Float>) {
@@ -24,9 +30,32 @@ enum class AdjustParam(val label: String, val range: ClosedFloatingPointRange<Fl
 enum class CropPreset(val label: String, val ratio: Float?) {
     FREE("Free", null),
     SQUARE("1:1", 1f),
-    FOUR_THREE("4:3", 4f / 3f),
-    THREE_FOUR("3:4", 3f / 4f),
+    FOUR_FIVE("4:5", 4f / 5f),
+    PORTRAIT("9:16", 9f / 16f),
     WIDE("16:9", 16f / 9f),
+    FOUR_THREE("4:3", 4f / 3f),
+}
+
+object CropBoundsMath {
+    /**
+     * Computes centered normalized [left, top, right, bottom] bounds matching [targetRatio]
+     * inside an image with aspect ratio [imageAspect] (width / height).
+     */
+    fun centeredCropForAspect(targetRatio: Float?, imageAspect: Float = 1f): List<Float> {
+        if (targetRatio == null || targetRatio <= 0f || imageAspect <= 0f) {
+            return listOf(0f, 0f, 1f, 1f)
+        }
+        val normalizedRatio = targetRatio / imageAspect
+        return if (normalizedRatio >= 1f) {
+            val cropH = (1f / normalizedRatio).coerceIn(0.1f, 1f)
+            val top = (1f - cropH) / 2f
+            listOf(0f, top, 1f, top + cropH)
+        } else {
+            val cropW = normalizedRatio.coerceIn(0.1f, 1f)
+            val left = (1f - cropW) / 2f
+            listOf(left, 0f, left + cropW, 1f)
+        }
+    }
 }
 
 enum class AdjustPreset(
@@ -100,6 +129,11 @@ data class EditorState(
     val brushColor: Color = AmoledPalette.Primary,
     val brushWidthFraction: Float = 0.012f,
     val strokes: List<EditorStroke> = emptyList(),
+    // Privacy Blur / Pixelate brush
+    val privacyBlurMode: PrivacyBlurMode = PrivacyBlurMode.PIXELATE,
+    val blurBrushWidthFraction: Float = 0.055f,
+    val blurIntensity: Float = 0.65f,
+    val blurStrokes: List<EditorStroke> = emptyList(),
     // Smart Object Erase brush mask
     val eraseBrushWidthFraction: Float = 0.045f,
     val eraseStrokes: List<EditorStroke> = emptyList(),
@@ -112,7 +146,8 @@ data class EditorState(
             cropLeft != 0f || cropTop != 0f || cropRight != 1f || cropBottom != 1f ||
             rotationDegrees != 0 || flipHorizontal || flipVertical ||
             brightness != 0f || contrast != 1f || saturation != 1f || temperature != 0f ||
-            textOverlays.isNotEmpty() || strokes.isNotEmpty() || eraseStrokes.isNotEmpty() ||
+            textOverlays.isNotEmpty() || strokes.isNotEmpty() ||
+            blurStrokes.isNotEmpty() || eraseStrokes.isNotEmpty() ||
             trimStartFraction != 0f || trimEndFraction != 1f
 
     companion object {

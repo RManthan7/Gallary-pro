@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
@@ -60,24 +63,35 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.data.SearchDateRange
+import com.amoled.gallery.data.SearchFilterState
+import com.amoled.gallery.data.SearchMediaType
 import com.amoled.gallery.data.StartupTab
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
+import com.amoled.gallery.util.BatchRenamePattern
 
 /**
  * Shared top shell header matching code.html (title + Search / Select / Settings circular icon buttons
- * plus expandable inline search bar).
+ * plus expandable inline search bar with combined OCR, album, media type, and date range filter chips).
  */
 @Composable
 fun GalleryShellHeader(
     title: String,
     searchOpen: Boolean,
     searchQuery: String,
+    searchFilters: SearchFilterState = SearchFilterState(query = searchQuery),
+    searchResultCount: Int = 0,
+    activeAlbumFilterName: String? = null,
     selectMode: Boolean,
     onToggleSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSearchMediaTypeChange: (SearchMediaType) -> Unit = {},
+    onSearchDateRangeChange: (SearchDateRange) -> Unit = {},
+    onClearAlbumFilter: () -> Unit = {},
+    onClearSearchFilters: () -> Unit = {},
     onToggleSelectMode: () -> Unit,
     onOpenSettings: () -> Unit,
     ocrIndexedCount: Int = 0,
@@ -149,7 +163,7 @@ fun GalleryShellHeader(
                 Box(modifier = Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "Search photos, text in screenshots, 4K...",
+                            text = "Search OCR text, folder, filename...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = AmoledPalette.OnSurfaceVariant,
                             maxLines = 1,
@@ -186,8 +200,85 @@ fun GalleryShellHeader(
                         .clickable { onToggleSearch() },
                 )
             }
+
+            // Combined filter strip: Media Type · Date Range · Album chip · Count
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (searchFilters.hasActiveFilters) {
+                    Text(
+                        text = "$searchResultCount",
+                        style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                        color = AmoledPalette.Primary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(AmoledPalette.PrimaryContainer)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                if (!activeAlbumFilterName.isNullOrBlank()) {
+                    SearchFilterChip(
+                        label = "$activeAlbumFilterName ×",
+                        selected = true,
+                        onClick = onClearAlbumFilter,
+                    )
+                }
+                SearchMediaType.entries.forEach { type ->
+                    SearchFilterChip(
+                        label = type.label,
+                        selected = searchFilters.mediaType == type && type != SearchMediaType.ALL,
+                        onClick = { onSearchMediaTypeChange(type) },
+                    )
+                }
+                SearchDateRange.entries.filter { it != SearchDateRange.ALL }.forEach { range ->
+                    SearchFilterChip(
+                        label = range.label,
+                        selected = searchFilters.dateRange == range,
+                        onClick = {
+                            onSearchDateRangeChange(
+                                if (searchFilters.dateRange == range) SearchDateRange.ALL else range
+                            )
+                        },
+                    )
+                }
+                if (searchFilters.hasActiveFilters) {
+                    SearchFilterChip(
+                        label = "Reset",
+                        selected = false,
+                        onClick = onClearSearchFilters,
+                    )
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun SearchFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+            .border(
+                width = 1.dp,
+                color = if (selected) AmoledPalette.Primary else AmoledPalette.OutlineVariant,
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    )
 }
 
 @Composable
@@ -267,6 +358,7 @@ fun MultiSelectActionBar(
     selectedCount: Int,
     canEditSingle: Boolean,
     onSelectAll: () -> Unit,
+    onRename: (() -> Unit)? = null,
     onShare: () -> Unit,
     onEdit: () -> Unit,
     onTrash: () -> Unit,
@@ -298,6 +390,11 @@ fun MultiSelectActionBar(
             IconButton(onClick = onSelectAll) {
                 Icon(Icons.Outlined.SelectAll, contentDescription = "Select all", tint = AmoledPalette.OnSurface)
             }
+            if (onRename != null && selectedCount > 0) {
+                IconButton(onClick = onRename) {
+                    Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = "Batch rename", tint = AmoledPalette.OnSurface)
+                }
+            }
             if (canEditSingle) {
                 IconButton(onClick = onEdit) {
                     Icon(Icons.Outlined.Edit, contentDescription = "Edit", tint = AmoledPalette.OnSurface)
@@ -311,6 +408,72 @@ fun MultiSelectActionBar(
             }
         }
     }
+}
+
+@Composable
+fun BatchRenameDialog(
+    items: List<MediaItem>,
+    onDismiss: () -> Unit,
+    onConfirm: (prefix: String) -> Unit,
+) {
+    var prefix by remember { mutableStateOf("Gallary") }
+    val previews = remember(prefix, items) {
+        BatchRenamePattern.preview(prefix, items, limit = 3)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AmoledPalette.SurfaceContainer,
+        title = { Text("Batch Rename (${items.size})", color = AmoledPalette.OnSurface) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Files will be numbered sequentially while preserving extensions.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmoledPalette.OnSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = prefix,
+                    onValueChange = { prefix = it.take(40) },
+                    label = { Text("Base name / prefix") },
+                    singleLine = true,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AmoledRadius.Sm))
+                        .background(AmoledPalette.SurfaceContainerHigh)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Preview", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+                    previews.forEach { name ->
+                        Text(name, style = MonoSmTextStyle, color = AmoledPalette.OnSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (items.size > previews.size) {
+                        Text("… +${items.size - previews.size} more", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(BatchRenamePattern.sanitizePrefix(prefix)) },
+                enabled = items.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmoledPalette.Primary,
+                    contentColor = AmoledPalette.OnPrimary,
+                ),
+            ) {
+                Text("Rename")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+            }
+        },
+    )
 }
 
 /**

@@ -112,12 +112,14 @@ fun SettingsScreen(
     onReIndexFacesNow: () -> Unit,
     onClearFaceIndex: () -> Unit,
     onScanOcrNow: () -> Unit,
+    onCancelOcrScan: () -> Unit = {},
     onClearOcrIndex: () -> Unit,
     onOpenCleaner: () -> Unit,
     onSaveSketchCloudConfig: (endpoint: String, apiKey: String) -> Unit,
     onGridColumnsChange: (Int) -> Unit,
     onDefaultStartupTabChange: (StartupTab) -> Unit,
     onCacheLimitChange: (Float) -> Unit,
+    onTrashRetentionDaysChange: (Int) -> Unit = {},
     onClearCache: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -578,7 +580,11 @@ fun SettingsScreen(
                                     onClick = onScanOcrNow,
                                     modifier = Modifier.weight(1f),
                                 )
-                                SecondaryPill("Clear", enabled = !ocrProgress.isRunning, onClick = onClearOcrIndex)
+                                if (ocrProgress.isRunning) {
+                                    SecondaryPill("Cancel", enabled = true, onClick = onCancelOcrScan)
+                                } else {
+                                    SecondaryPill("Clear", enabled = true, onClick = onClearOcrIndex)
+                                }
                             }
                         }
 
@@ -614,6 +620,40 @@ fun SettingsScreen(
                 title = "Storage & Cache",
                 subtitle = "Keep scrolling fast and memory bounded",
             ) {
+                // Trash retention selector (7 / 15 / 30 days)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Trash retention", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                            Text("Auto-clear Gallary Trash after expiry", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                        }
+                        Text(
+                            text = "${settings.trashRetentionDays} days",
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.Primary,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(7, 15, 30).forEach { days ->
+                            ChoicePill(
+                                label = "$days days",
+                                selected = settings.trashRetentionDays == days,
+                                onClick = { onTrashRetentionDaysChange(days) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                SettingsDivider()
+
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
