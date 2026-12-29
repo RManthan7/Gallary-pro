@@ -244,6 +244,24 @@ private fun GalleryRoot(
                     MediaViewerScreen(
                         items = viewerItems,
                         initialItemUri = dest.currentItemUri,
+                        audioBalance = state.settings.audioBalance,
+                        monoAudioEnabled = state.settings.monoAudioEnabled,
+                        onAudioBalanceChange = vm::setAudioBalance,
+                        onMonoToggle = vm::setMonoAudioEnabled,
+                        onEnterPip = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                runCatching {
+                                    val params = android.app.PictureInPictureParams.Builder()
+                                        .setAspectRatio(android.util.Rational(16, 9))
+                                        .build()
+                                    activity.enterPictureInPictureMode(params)
+                                }.onFailure {
+                                    vm.emitMessage("PiP not available on this device")
+                                }
+                            } else {
+                                vm.emitMessage("Picture-in-Picture requires Android 8.0+")
+                            }
+                        },
                         onBack = ::handleBackAction,
                         onEdit = { item, tool -> vm.openEditor(item, tool) },
                         onShare = { item, strip -> vm.shareItems(listOf(item), forceStripMetadata = strip) },
@@ -297,6 +315,8 @@ private fun GalleryRoot(
                         cleanerFlaggedCount = state.cleanerReport.totalFlaggedCount,
                         onBack = ::handleBackAction,
                         onAccentHexChange = vm::setAccentHex,
+                        onAudioBalanceChange = vm::setAudioBalance,
+                        onMonoAudioChange = vm::setMonoAudioEnabled,
                         onGooglePhotosBackupChange = vm::setGooglePhotosBackup,
                         onOnThisDayChange = vm::setOnThisDay,
                         onToggleViewHiddenAlbums = { enable ->

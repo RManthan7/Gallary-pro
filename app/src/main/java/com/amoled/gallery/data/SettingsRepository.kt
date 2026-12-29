@@ -37,6 +37,8 @@ class SettingsRepository(private val context: Context) {
         val CACHE_LIMIT_GB = floatPreferencesKey("cache_limit_gb")
         val ACCENT_HEX = stringPreferencesKey("accent_hex")
         val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
+        val AUDIO_BALANCE = floatPreferencesKey("audio_balance")
+        val MONO_AUDIO = booleanPreferencesKey("mono_audio_enabled")
 
         val PINNED_ALBUMS = stringSetPreferencesKey("pinned_album_ids")
         val OTHERS_ALBUMS = stringSetPreferencesKey("others_album_ids")
@@ -84,6 +86,8 @@ class SettingsRepository(private val context: Context) {
             trashRetentionDays = (prefs[Keys.TRASH_RETENTION_DAYS] ?: 30).let {
                 if (it in SmartCollectionsEngine.TRASH_RETENTION_OPTIONS) it else 30
             },
+            audioBalance = (prefs[Keys.AUDIO_BALANCE] ?: 0f).coerceIn(-1f, 1f),
+            monoAudioEnabled = prefs[Keys.MONO_AUDIO] ?: false,
             pinnedAlbumIds = prefs[Keys.PINNED_ALBUMS].orEmpty(),
             othersAlbumIds = prefs[Keys.OTHERS_ALBUMS].orEmpty(),
             explicitOutsideOthersAlbumIds = prefs[Keys.EXPLICIT_OUTSIDE_OTHERS_ALBUMS].orEmpty(),
@@ -110,6 +114,8 @@ class SettingsRepository(private val context: Context) {
     suspend fun setTrashRetentionDays(days: Int) = update {
         it[Keys.TRASH_RETENTION_DAYS] = if (days in SmartCollectionsEngine.TRASH_RETENTION_OPTIONS) days else 30
     }
+    suspend fun setAudioBalance(balance: Float) = update { it[Keys.AUDIO_BALANCE] = balance.coerceIn(-1f, 1f) }
+    suspend fun setMonoAudioEnabled(enabled: Boolean) = update { it[Keys.MONO_AUDIO] = enabled }
 
     suspend fun toggleAlbumPinned(bucketId: String) = update { prefs ->
         val current = prefs[Keys.PINNED_ALBUMS].orEmpty().toMutableSet()

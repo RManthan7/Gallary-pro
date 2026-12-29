@@ -100,6 +100,10 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.video)
 
+    // Media3 / ExoPlayer for wide format playback (MP4, MKV, WebM, MOV) + custom PCM L/R balance DSP
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.ui)
+
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

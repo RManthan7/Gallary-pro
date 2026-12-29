@@ -1018,6 +1018,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         settingsRepo.setTrashRetentionDays(days)
         emitMessage("Trash retention set to $days days")
     }
+    fun setAudioBalance(balance: Float) = viewModelScope.launch {
+        settingsRepo.setAudioBalance(balance.coerceIn(-1f, 1f))
+    }
+    fun setMonoAudioEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setMonoAudioEnabled(enabled)
+        emitMessage(if (enabled) "Mono audio enabled" else "Stereo audio enabled")
+    }
     fun setAccentHex(hex: String) = viewModelScope.launch {
         val normalized = com.amoled.gallery.ui.theme.AccentPresets.normalizeHex(hex)
         settingsRepo.setAccentHex(normalized)

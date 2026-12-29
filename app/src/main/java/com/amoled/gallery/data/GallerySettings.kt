@@ -15,6 +15,8 @@ data class GallerySettings(
     val cacheLimitGb: Float = 2.0f,
     val accentHex: String = "#00F0FF",
     val trashRetentionDays: Int = 30,
+    val audioBalance: Float = 0f,
+    val monoAudioEnabled: Boolean = false,
 
     // Album customization (persisted strictly gallery-only; never renames device folders)
     val pinnedAlbumIds: Set<String> = emptySet(),

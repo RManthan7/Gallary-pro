@@ -40,7 +40,9 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Face
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Key
@@ -59,6 +61,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -88,6 +92,7 @@ import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
+import com.amoled.gallery.video.AudioBalanceMath
 import java.util.Locale
 
 @Composable
@@ -101,6 +106,8 @@ fun SettingsScreen(
     cleanerFlaggedCount: Int,
     onBack: () -> Unit,
     onAccentHexChange: (String) -> Unit,
+    onAudioBalanceChange: (Float) -> Unit = {},
+    onMonoAudioChange: (Boolean) -> Unit = {},
     onGooglePhotosBackupChange: (Boolean) -> Unit,
     onOnThisDayChange: (Boolean) -> Unit,
     onToggleViewHiddenAlbums: (Boolean) -> Unit,
@@ -374,6 +381,84 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Audio & Earbuds (Left/Right balance, Mono downmix, System Accessibility shortcut)
+        item {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            SettingsSectionCard(
+                icon = Icons.Outlined.Headphones,
+                title = "Audio & Earbuds",
+                subtitle = "Per-video L/R balance & Bluetooth shortcut",
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Left / Right Balance", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
+                            Text("Live ExoPlayer channel panning", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = AudioBalanceMath.formatBalanceLabel(settings.audioBalance),
+                                style = MonoSmTextStyle,
+                                color = AmoledPalette.Primary,
+                            )
+                            Text(
+                                text = "Center",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmoledPalette.OnPrimaryContainer,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AmoledPalette.PrimaryContainer)
+                                    .clickable { onAudioBalanceChange(0f) }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("L", style = MonoSmTextStyle, color = AmoledPalette.OnSurfaceVariant)
+                        Slider(
+                            value = settings.audioBalance,
+                            onValueChange = onAudioBalanceChange,
+                            valueRange = -1f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AmoledPalette.Primary,
+                                activeTrackColor = AmoledPalette.Primary,
+                                inactiveTrackColor = AmoledPalette.SurfaceContainerHighest,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("R", style = MonoSmTextStyle, color = AmoledPalette.OnSurfaceVariant)
+                    }
+                }
+
+                SettingsDivider()
+
+                ToggleSettingRow(
+                    icon = Icons.Outlined.GraphicEq,
+                    title = "Mono Audio (Downmix)",
+                    subtitle = "Merge stereo L+R channels for single-earbud listening",
+                    checked = settings.monoAudioEnabled,
+                    onCheckedChange = onMonoAudioChange,
+                )
+
+                SettingsNavRow(
+                    icon = Icons.Outlined.Headphones,
+                    title = "System Audio Balance",
+                    subtitle = "Open Android Accessibility for global Bluetooth earbuds",
+                    badgeText = "Open",
+                    onClick = { AudioBalanceMath.openSystemAudioBalanceSettings(ctx) },
+                )
             }
         }
 
