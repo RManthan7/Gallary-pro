@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -94,6 +95,7 @@ fun GalleryShellHeader(
     onClearSearchFilters: () -> Unit = {},
     onToggleSelectMode: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenDocScanner: (() -> Unit)? = null,
     ocrIndexedCount: Int = 0,
     ocrScanning: Boolean = false,
     onScanOcr: (() -> Unit)? = null,
@@ -122,6 +124,14 @@ fun GalleryShellHeader(
                 overflow = TextOverflow.Ellipsis,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onOpenDocScanner != null) {
+                    HeaderCircleButton(
+                        icon = Icons.Outlined.DocumentScanner,
+                        contentDescription = "Scan document",
+                        highlighted = false,
+                        onClick = onOpenDocScanner,
+                    )
+                }
                 HeaderCircleButton(
                     icon = Icons.Outlined.Search,
                     contentDescription = "Search gallery",

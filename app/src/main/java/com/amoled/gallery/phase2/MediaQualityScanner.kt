@@ -104,6 +104,7 @@ object MediaQualityMath {
  */
 class MediaQualityScanner(private val context: Context) {
 
+    private val scanMutex = kotlinx.coroutines.sync.Mutex()
     private val _progress = MutableStateFlow(CleanerScanProgress(0, 0, isRunning = false))
     private val _report = MutableStateFlow(CleanerReport())
 
@@ -112,11 +113,15 @@ class MediaQualityScanner(private val context: Context) {
 
     suspend fun scan(photos: List<MediaItem>, maxItems: Int = 320): CleanerReport =
         withContext(Dispatchers.IO) {
+            if (!scanMutex.tryLock()) {
+                return@withContext _report.value
+            }
             val targets = photos.filter { !it.isVideo }.take(maxItems)
             if (targets.isEmpty()) {
                 val empty = CleanerReport()
                 _report.value = empty
                 _progress.value = CleanerScanProgress(0, 0, isRunning = false)
+                scanMutex.unlock()
                 return@withContext empty
             }
 
@@ -128,15 +133,16 @@ class MediaQualityScanner(private val context: Context) {
                 com.amoled.gallery.util.DevicePerfGuard.lowerThreadPriority()
                 for ((idx, item) in targets.withIndex()) {
                     coroutineContext.ensureActive()
-                    com.amoled.gallery.util.DevicePerfGuard.awaitSmoothWindow(context)
                     val bitmap = decodeSmallBitmap(item.uri, maxDimension = 180)
                     if (bitmap != null) {
-                        val dHash = computeDHash(bitmap)
-                        val sharpness = computeSharpness(bitmap)
-                        fingerprints.add(Fingerprinted(item, dHash, sharpness))
+                        runCatching {
+                            val dHash = computeDHash(bitmap)
+                            val sharpness = computeSharpness(bitmap)
+                            fingerprints.add(Fingerprinted(item, dHash, sharpness))
+                        }
                         bitmap.recycle()
                     }
-                    if ((idx + 1) % 6 == 0 || idx == targets.lastIndex) {
+                    if ((idx + 1) % 3 == 0 || idx == targets.lastIndex) {
                         _progress.value = CleanerScanProgress(
                             processedCount = idx + 1,
                             totalCount = targets.size,
@@ -162,7 +168,6 @@ class MediaQualityScanner(private val context: Context) {
                         }
                     }
                     if (group.size >= 2) {
-                        // Prefer sharpest + highest-res image as "Best"
                         val best = group.maxByOrNull {
                             it.sharpness * 1.2f + (it.item.sizeBytes / 1_000_000f)
                         } ?: group.first()
@@ -185,7 +190,6 @@ class MediaQualityScanner(private val context: Context) {
                     }
                 }
 
-                // Flag blurry / out-of-focus photos (excluding exact duplicates already kept as best? Keep all soft photos sorted worst-first)
                 val blurry = fingerprints
                     .filter { it.sharpness < MediaQualityMath.BLUR_VARIANCE_THRESHOLD }
                     .sortedBy { it.sharpness }
@@ -202,6 +206,11 @@ class MediaQualityScanner(private val context: Context) {
             } catch (ce: CancellationException) {
                 _progress.value = _progress.value.copy(isRunning = false)
                 throw ce
+            } catch (_: Exception) {
+                _progress.value = _progress.value.copy(isRunning = false)
+                _report.value
+            } finally {
+                scanMutex.unlock()
             }
         }
 

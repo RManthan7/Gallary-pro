@@ -169,9 +169,10 @@ fun PhotosScreen(
         initialFirstVisibleItemScrollOffset = initialScrollOffset.coerceAtLeast(0),
     )
 
-    // Save exact scroll offset whenever Photos leaves composition (Viewer/Editor/Tab switch)
+    // Save exact scroll offset and clear scrolling lock whenever Photos leaves composition
     DisposableEffect(listState) {
         onDispose {
+            DevicePerfGuard.setScrolling(false)
             onSaveScrollPosition(
                 listState.firstVisibleItemIndex,
                 listState.firstVisibleItemScrollOffset,

@@ -26,18 +26,20 @@ class FaceClusteringMathTest {
     }
 
     @Test
-    fun consolidateClusters_mergesModeratePoseVariation() {
-        val a = FaceClusteringMath.normalize(floatArrayOf(1f, 0f, 0f, 0f))
-        // cos ~0.65 (would previously split under 0.74 threshold)
-        val b = FaceClusteringMath.normalize(floatArrayOf(0.65f, 0.76f, 0f, 0f))
-        val c = FaceClusteringMath.normalize(floatArrayOf(0f, 0f, 1f, 0f))
+    fun consolidateClusters_separatesDistinctPeopleAndMergesCloseMatches() {
+        val personA1 = FaceClusteringMath.normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val personA2 = FaceClusteringMath.normalize(floatArrayOf(0.84f, 0.54f, 0f, 0f)) // cos ~0.84 -> same person
+        val personB = FaceClusteringMath.normalize(floatArrayOf(0.55f, 0.83f, 0f, 0f))  // cos ~0.55 vs A1 -> separate person
+        val personC = FaceClusteringMath.normalize(floatArrayOf(0f, 0f, 1f, 0f))        // orthogonal -> separate person
+
         val merged = FaceClusteringMath.consolidateClusters(
             listOf(
-                FaceCluster("1", "Person 1", null, emptyList(), null, a),
-                FaceCluster("2", "Person 2", null, emptyList(), null, b),
-                FaceCluster("3", "Person 3", null, emptyList(), null, c),
+                FaceCluster("1", "Person 1", null, emptyList(), null, personA1),
+                FaceCluster("2", "Person 2", null, emptyList(), null, personA2),
+                FaceCluster("3", "Person 3", null, emptyList(), null, personB),
+                FaceCluster("4", "Person 4", null, emptyList(), null, personC),
             )
         )
-        assertEquals(2, merged.size)
+        assertEquals(3, merged.size)
     }
 }

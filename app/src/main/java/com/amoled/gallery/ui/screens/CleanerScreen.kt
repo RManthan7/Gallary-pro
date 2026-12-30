@@ -159,24 +159,37 @@ fun CleanerScreen(
                 }
             }
 
-            if (progress.isRunning && progress.totalCount > 0) {
+            if (progress.isRunning) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = AmoledSpacing.PageMargin, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    LinearProgressIndicator(
-                        progress = { (progress.processedCount.toFloat() / progress.totalCount).coerceIn(0f, 1f) },
-                        color = AmoledPalette.Primary,
-                        trackColor = AmoledPalette.SurfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = "Analyzing ${progress.processedCount}/${progress.totalCount} photos on-device...",
-                        style = MonoSmTextStyle,
-                        color = AmoledPalette.OnSurfaceVariant,
-                    )
+                    if (progress.totalCount > 0) {
+                        LinearProgressIndicator(
+                            progress = { (progress.processedCount.toFloat() / progress.totalCount).coerceIn(0f, 1f) },
+                            color = AmoledPalette.Primary,
+                            trackColor = AmoledPalette.SurfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Analyzing ${progress.processedCount}/${progress.totalCount} photos on-device...",
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.OnSurfaceVariant,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = AmoledPalette.Primary,
+                            trackColor = AmoledPalette.SurfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Starting on-device duplicate & blur scan...",
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.OnSurfaceVariant,
+                        )
+                    }
                 }
             }
 

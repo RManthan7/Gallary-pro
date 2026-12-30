@@ -26,6 +26,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -41,8 +43,8 @@ import kotlin.math.sqrt
  * Calibrated to avoid splitting the same person into 4-5 separate clusters across pose/lighting changes.
  */
 object FaceClusteringMath {
-    const val SIMILARITY_THRESHOLD = 0.64f
-    const val CONSOLIDATION_THRESHOLD = 0.62f
+    const val SIMILARITY_THRESHOLD = 0.74f
+    const val CONSOLIDATION_THRESHOLD = 0.78f
 
     fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
         if (a.isEmpty() || b.isEmpty() || a.size != b.size) return 0f
@@ -153,8 +155,8 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
 
     private val mutex = Mutex()
     private val clustersDir = File(context.filesDir, "face_crops").apply { mkdirs() }
-    private val indexFile = File(context.filesDir, "face_clusters_v2.dat")
-    private val scannedFile = File(context.filesDir, "face_scanned_uris_v2.dat")
+    private val indexFile = File(context.filesDir, "face_clusters_v3.dat")
+    private val scannedFile = File(context.filesDir, "face_scanned_uris_v3.dat")
 
     private val _clusters = MutableStateFlow<List<FaceCluster>>(emptyList())
     private val _progress = MutableStateFlow(FaceScanProgress(0, 0, isRunning = false))
@@ -207,8 +209,8 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 com.amoled.gallery.util.DevicePerfGuard.lowerThreadPriority()
                 for ((index, uri) in pending.withIndex()) {
                     coroutineContext.ensureActive()
-                    com.amoled.gallery.util.DevicePerfGuard.awaitSmoothWindow(context)
-                    val bitmap = decodeScaledBitmap(uri, maxDimension = 768)
+                    yield()
+                    val bitmap = decodeScaledBitmap(uri, maxDimension = 720)
                     if (bitmap != null) {
                         val (samples, fallbackUsed) = detectFaceSamples(bitmap)
                         if (fallbackUsed) usedFallback = true
@@ -229,9 +231,9 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                                 FaceClusteringMath.similarityWithMirror(c.sampleVector, descriptor, flippedDescriptor)
                             } ?: 0f
 
-                            // Relax threshold slightly for profile turns (yaw > 18 deg)
+                            // Small relaxation only for steep profile angles so strangers never collapse into Person 1
                             val effectiveThreshold = (FaceClusteringMath.SIMILARITY_THRESHOLD - sample.yawPenalty)
-                                .coerceAtLeast(0.56f)
+                                .coerceAtLeast(0.68f)
 
                             if (bestIdx != null && bestScore >= effectiveThreshold) {
                                 val existing = workingClusters[bestIdx]
@@ -272,10 +274,11 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                     scannedUris.add(uri.toString())
 
                     if ((index + 1) % 3 == 0 || index == pending.lastIndex) {
-                        val mergedSnapshot = if ((index + 1) % 15 == 0 || index == pending.lastIndex) {
+                        val mergedSnapshot = if ((index + 1) % 24 == 0 || index == pending.lastIndex) {
                             FaceClusteringMath.consolidateClusters(workingClusters).also { consolidated ->
                                 workingClusters.clear()
                                 workingClusters.addAll(consolidated)
+                                persistState(consolidated)
                             }
                         } else {
                             workingClusters.sortedByDescending { it.itemUris.size }
@@ -596,9 +599,14 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 lbpVec[base + b] = prev * 0.2f + curr * 0.6f + next * 0.2f
             }
         }
+        // Mean-center orientation bins so flat gradient bias doesn't inflate cosine similarity across strangers
+        var lbpMean = 0f
+        for (v in lbpVec) lbpMean += v
+        lbpMean /= lbpVec.size.toFloat()
+        for (i in lbpVec.indices) lbpVec[i] -= lbpMean
         val normLbp = FaceClusteringMath.normalize(lbpVec)
 
-        // Part B: Shift-tolerant 4x4 normalized Y + Cb/Cr chroma
+        // Part B: Shift-tolerant 4x4 normalized Y + Cb/Cr chroma (already zero-mean per channel!)
         val colThumb = Bitmap.createScaledBitmap(inner, 4, 4, true)
         if (inner !== crop) inner.recycle()
         val appVec = FloatArray(4 * 4 * 3)
@@ -621,19 +629,26 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
         colThumb.recycle()
         val mY = sumY / 16f; val mCb = sumCb / 16f; val mCr = sumCr / 16f
         for (k in 0 until 16) {
-            appVec[k * 3] = (yArr[k] - mY) * 0.85f
-            appVec[k * 3 + 1] = (cbArr[k] - mCb) * 1.1f
-            appVec[k * 3 + 2] = (crArr[k] - mCr) * 1.1f
+            appVec[k * 3] = (yArr[k] - mY) * 0.9f
+            appVec[k * 3 + 1] = (cbArr[k] - mCb) * 1.15f
+            appVec[k * 3 + 2] = (crArr[k] - mCr) * 1.15f
         }
         val normApp = FaceClusteringMath.normalize(appVec)
-        val normGeom = FaceClusteringMath.normalize(geomRatios)
 
-        // Weighted fusion: identity-stable geometry 0.75 + smoothed texture 0.55 + chroma 0.38
+        // Mean-center geometric ratios against typical human template so every person doesn't score ~0.98!
+        val avgHuman = floatArrayOf(0.43f, 0.42f, 0.88f, 0.28f, 0.16f, 0.85f)
+        val centeredGeom = FloatArray(geomRatios.size) { i ->
+            val baseline = avgHuman.getOrElse(i) { 0.5f }
+            (geomRatios[i] - baseline) * 6f
+        }
+        val normGeom = FaceClusteringMath.normalize(centeredGeom)
+
+        // Balanced zero-mean fusion: texture 0.62 + appearance 0.56 + centered geometry 0.22
         val out = FloatArray(normLbp.size + normApp.size + normGeom.size)
         var pos = 0
-        for (v in normLbp) out[pos++] = v * 0.55f
-        for (v in normApp) out[pos++] = v * 0.38f
-        for (v in normGeom) out[pos++] = v * 0.75f
+        for (v in normLbp) out[pos++] = v * 0.62f
+        for (v in normApp) out[pos++] = v * 0.56f
+        for (v in normGeom) out[pos++] = v * 0.22f
         return FaceClusteringMath.normalize(out)
     }
 

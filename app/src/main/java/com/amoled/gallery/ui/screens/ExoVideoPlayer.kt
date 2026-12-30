@@ -293,7 +293,21 @@ fun ExoVideoPlayerPage(
 
     val handle = remember(exoPlayer) { ExoPlayerHandle(exoPlayer, balanceProcessor) }
 
-    var playerError by remember(item.uriString) { mutableStateOf<String?>(null) }
+    val likelyPlayitLocked = remember(item.uriString, item.displayName, item.relativePath, item.mimeType) {
+        ExternalVideoPlayerHelper.isLikelyPlayitLocked(
+            displayName = item.displayName,
+            relativePath = item.relativePath,
+            mimeType = item.mimeType,
+        )
+    }
+
+    var playerError by remember(item.uriString) {
+        mutableStateOf<String?>(
+            if (likelyPlayitLocked) {
+                "This file appears to use a proprietary PLAYit-locked format that standard Android codecs cannot decode."
+            } else null
+        )
+    }
     var unsupportedTrackHint by remember(item.uriString) { mutableStateOf<String?>(null) }
     var gestureHudLabel by remember { mutableStateOf<String?>(null) }
     var gestureHudIconIsVolume by remember { mutableStateOf(false) }
@@ -629,14 +643,16 @@ fun ExoVideoPlayerPage(
                     .clip(CircleShape)
                     .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.86f))
                     .border(1.dp, AmoledPalette.Error.copy(alpha = 0.5f), CircleShape)
-                    .clickable { ExternalVideoPlayerHelper.openExternal(context, item.uri, item.mimeType) }
+                    .clickable {
+                        ExternalVideoPlayerHelper.openInPlayitOrExternal(context, item.uri, item.mimeType, preferPlayit = true)
+                    }
                     .padding(horizontal = 12.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(Icons.Outlined.ErrorOutline, null, tint = AmoledPalette.Error, modifier = Modifier.size(14.dp))
                 Text(
-                    text = "$trackWarn · Open external",
+                    text = "$trackWarn · Open in PLAYit",
                     style = MaterialTheme.typography.labelSmall,
                     color = AmoledPalette.OnSurface,
                 )
@@ -693,9 +709,10 @@ fun ExoVideoPlayerPage(
             }
         }
 
-        // Clean, non-intrusive error banner with Retry & Open External (PLAYit/VLC/MX Player)
+        // Clean, non-intrusive error banner with Retry & Open in PLAYit / External Player
         val err = playerError
         if (err != null) {
+            val hasPlayit = remember(context) { ExternalVideoPlayerHelper.isPlayitInstalled(context) }
             Column(
                 modifier = Modifier
                     .padding(horizontal = 24.dp)
@@ -707,7 +724,11 @@ fun ExoVideoPlayerPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Icon(Icons.Outlined.ErrorOutline, null, tint = AmoledPalette.Error, modifier = Modifier.size(30.dp))
-                Text("Can't decode this video natively", style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
+                Text(
+                    text = if (likelyPlayitLocked) "PLAYit-protected / unsupported stream" else "Can't decode this video natively",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AmoledPalette.OnSurface,
+                )
                 Text(
                     text = err,
                     style = MaterialTheme.typography.bodySmall,
@@ -725,12 +746,19 @@ fun ExoVideoPlayerPage(
                         Text("Retry")
                     }
                     Button(
-                        onClick = { ExternalVideoPlayerHelper.openExternal(context, item.uri, item.mimeType) },
+                        onClick = {
+                            ExternalVideoPlayerHelper.openInPlayitOrExternal(
+                                context = context,
+                                uri = item.uri,
+                                mimeType = item.mimeType,
+                                preferPlayit = hasPlayit || likelyPlayitLocked,
+                            )
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
                     ) {
                         Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Open External")
+                        Text(if (hasPlayit) "Open in PLAYit" else "External Player")
                     }
                 }
             }

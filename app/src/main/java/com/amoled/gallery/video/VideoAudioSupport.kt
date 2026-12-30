@@ -95,6 +95,54 @@ object AudioBalanceMath {
 }
 
 object ExternalVideoPlayerHelper {
+    const val PLAYIT_PACKAGE = "com.playit.videoplayer"
+
+    /**
+     * Pure-Kotlin heuristic to spot proprietary PLAYit-locked/cached video streams
+     * that standard Android MediaCodec/Media3 cannot decode directly.
+     */
+    fun isLikelyPlayitLocked(
+        displayName: String,
+        relativePath: String,
+        mimeType: String,
+    ): Boolean {
+        val name = displayName.lowercase(Locale.US)
+        val path = relativePath.lowercase(Locale.US)
+        val mime = mimeType.lowercase(Locale.US)
+        return name.endsWith(".playit") ||
+            name.endsWith(".pdl") ||
+            name.contains("_playit") ||
+            name.contains("playit_") ||
+            path.contains("playit") && (mime == "application/octet-stream" || name.endsWith(".bin") || name.endsWith(".dat")) ||
+            mime == "application/octet-stream"
+    }
+
+    fun isPlayitInstalled(context: Context): Boolean {
+        return runCatching {
+            context.packageManager.getPackageInfo(PLAYIT_PACKAGE, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun openInPlayitOrExternal(
+        context: Context,
+        uri: Uri,
+        mimeType: String,
+        preferPlayit: Boolean = false,
+    ): Boolean {
+        val resolvedMime = mimeType.ifBlank { "video/*" }
+        if (preferPlayit && isPlayitInstalled(context)) {
+            val direct = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, resolvedMime)
+                setPackage(PLAYIT_PACKAGE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started = runCatching { context.startActivity(direct); true }.getOrDefault(false)
+            if (started) return true
+        }
+        return openExternal(context, uri, resolvedMime)
+    }
+
     fun openExternal(context: Context, uri: Uri, mimeType: String): Boolean {
         val resolvedMime = mimeType.ifBlank { "video/*" }
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -102,19 +150,18 @@ object ExternalVideoPlayerHelper {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
-            val chooser = Intent.createChooser(intent, "Open video with")
+            val chooser = Intent.createChooser(intent, "Open in PLAYit / External Player")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(chooser)
             true
         }.getOrElse {
-            // Fallback to generic video/* if specific container MIME had no matching handler
             runCatching {
                 val fallback = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, "video/*")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(
-                    Intent.createChooser(fallback, "Open video with")
+                    Intent.createChooser(fallback, "Open in PLAYit / External Player")
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
                 true

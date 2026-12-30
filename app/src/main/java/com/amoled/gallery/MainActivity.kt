@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,8 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.amoled.gallery.data.StartupTab
+import com.amoled.gallery.phase2.DocumentScanResult
+import com.amoled.gallery.phase2.DocumentScannerHelper
 import com.amoled.gallery.ui.BackOutcome
 import com.amoled.gallery.ui.GalleryDestination
 import com.amoled.gallery.ui.GalleryViewModel
@@ -58,6 +61,7 @@ import com.amoled.gallery.ui.components.FloatingBottomNav
 import com.amoled.gallery.ui.components.GalleryShellHeader
 import com.amoled.gallery.ui.components.MultiSelectActionBar
 import com.amoled.gallery.ui.components.VaultPinDialog
+import com.amoled.gallery.ui.editor.DocumentScanDialog
 import com.amoled.gallery.ui.editor.EditorScreen
 import com.amoled.gallery.ui.screens.AlbumsScreen
 import com.amoled.gallery.ui.screens.CleanerScreen
@@ -68,7 +72,10 @@ import com.amoled.gallery.ui.screens.PhotosScreen
 import com.amoled.gallery.ui.screens.SettingsScreen
 import com.amoled.gallery.ui.theme.AmoledGalleryTheme
 import com.amoled.gallery.ui.theme.AmoledPalette
+import com.amoled.gallery.util.DocScanHelper
 import com.amoled.gallery.util.VaultSecurityHelper
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,6 +140,71 @@ private fun GalleryRoot(
         } else {
             vm.emitMessage("Empty Recycle Bin cancelled")
         }
+    }
+
+    val uiScope = rememberCoroutineScope()
+    var cameraDocTempUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var cameraDocScanResult by remember { mutableStateOf<DocumentScanResult?>(null) }
+
+    val fallbackCameraDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val uri = cameraDocTempUri
+        cameraDocTempUri = null
+        if (saved && uri != null) {
+            uiScope.launch {
+                vm.emitMessage("Detecting document edges & deskewing...")
+                runCatching {
+                    DocumentScannerHelper.scanDocument(context, uri)
+                }.onSuccess { result ->
+                    cameraDocScanResult = result
+                }.onFailure { err ->
+                    vm.emitMessage("Doc scan failed: ${err.message ?: "Error"}")
+                }
+            }
+        }
+    }
+
+    val mlKitDocScannerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(res.data)
+            val pages = scanResult?.pages.orEmpty()
+            if (pages.isNotEmpty()) {
+                uiScope.launch {
+                    var savedCount = 0
+                    for (page in pages) {
+                        val dest = DocScanHelper.saveScannedUriToGallery(context, page.imageUri)
+                        if (dest != null) savedCount++
+                    }
+                    if (savedCount > 0) {
+                        vm.refreshMediaDelta()
+                        vm.emitMessage("Saved $savedCount scanned page(s) to Gallary/Scans")
+                    } else {
+                        vm.emitMessage("Could not save scanned pages")
+                    }
+                }
+            }
+        }
+    }
+
+    fun launchDocScanner() {
+        val client = DocScanHelper.buildScannerClient()
+        client.getStartScanIntent(activity)
+            .addOnSuccessListener { intentSender ->
+                mlKitDocScannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+            }
+            .addOnFailureListener {
+                // Fallback to system camera + in-app 4-corner deskew/Magic Color/B&W Crisp pipeline
+                runCatching {
+                    val tempUri = DocScanHelper.createTempCameraUri(context)
+                    cameraDocTempUri = tempUri
+                    fallbackCameraDocLauncher.launch(tempUri)
+                }.onFailure { err ->
+                    vm.emitMessage("Camera unavailable: ${err.message ?: "Error"}")
+                }
+            }
     }
 
     fun handleBackAction() {
@@ -420,6 +492,7 @@ private fun GalleryRoot(
                             onClearSearchFilters = vm::clearSearchFilters,
                             onToggleSelectMode = vm::toggleSelectMode,
                             onOpenSettings = vm::openSettings,
+                            onOpenDocScanner = ::launchDocScanner,
                             ocrIndexedCount = state.ocrIndexedCount,
                             ocrScanning = state.ocrProgress.isRunning,
                             onScanOcr = vm::scanOcrNow,
@@ -580,6 +653,26 @@ private fun GalleryRoot(
                 vm.saveNewPin(entered)
                 null
             },
+        )
+    }
+
+    cameraDocScanResult?.let { scanned ->
+        DocumentScanDialog(
+            result = scanned,
+            onDismiss = { cameraDocScanResult = null },
+            onSaveCropped = { bitmap ->
+                cameraDocScanResult = null
+                uiScope.launch {
+                    val saved = DocScanHelper.saveBitmapToGallery(context, bitmap)
+                    if (saved != null) {
+                        vm.refreshMediaDelta()
+                        vm.emitMessage("Saved scanned document to Gallary/Scans")
+                    } else {
+                        vm.emitMessage("Failed to save scanned document")
+                    }
+                }
+            },
+            onCopied = vm::emitMessage,
         )
     }
 }

@@ -19,6 +19,15 @@
     <!-- Optional BYOK Sketch-to-Image cloud fallback (unused when endpoint/key are blank) -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Android 11+ package visibility for PLAYit and external video players -->
+    <queries>
+        <package android:name="com.playit.videoplayer" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
+
     <application
         android:name=".GalleryApp"
         android:allowBackup="true"

@@ -10,10 +10,11 @@ import android.os.Process
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Lightweight runtime guard keeping scrolling locked at 60/120fps on mid/low-RAM devices:
- * - Pauses background AI indexing while the user is actively scrolling/flinging.
+ * - Pauses background AI indexing while the user is actively scrolling/flinging (bounded timeout prevents deadlocks).
  * - Throttles work under Power Saver, low battery (<15% unplugged), or thermal stress.
  * - Lowers worker thread priority to THREAD_PRIORITY_BACKGROUND.
  */
@@ -58,15 +59,23 @@ object DevicePerfGuard {
     }
 
     /**
-     * Suspends cleanly until scrolling stops and applies a tiny thermal/battery yield if needed.
+     * Suspends briefly until scrolling stops (max 1.8s so leaving a screen mid-fling can never deadlock scans)
+     * and applies a tiny thermal/battery yield if needed.
      */
     suspend fun awaitSmoothWindow(context: Context) {
         if (_isScrolling.value) {
-            _isScrolling.first { !it }
-            delay(180L)
+            val settled = withTimeoutOrNull(1800L) {
+                _isScrolling.first { !it }
+                true
+            } ?: false
+            if (!settled) {
+                _isScrolling.value = false
+            } else {
+                delay(120L)
+            }
         }
         if (isThermalOrBatteryConstrained(context)) {
-            delay(250L)
+            delay(150L)
         }
     }
 }

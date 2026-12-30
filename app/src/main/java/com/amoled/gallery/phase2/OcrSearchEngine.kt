@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.coroutines.coroutineContext
 
@@ -86,7 +87,9 @@ class OcrSearchEngine(private val context: Context) {
                     val extracted = if (bitmap != null) {
                         val text = try {
                             val image = InputImage.fromBitmap(bitmap, 0)
-                            recognizer.process(image).await().text
+                            withTimeoutOrNull(5_000L) {
+                                recognizer.process(image).await().text
+                            }.orEmpty()
                         } catch (_: Exception) {
                             ""
                         } finally {
@@ -101,7 +104,7 @@ class OcrSearchEngine(private val context: Context) {
                     existing[uri.toString()] = extracted
                     if (extracted.isNotEmpty()) withText++
 
-                    if ((i + 1) % 4 == 0 || i == pending.lastIndex) {
+                    if ((i + 1) % 2 == 0 || i == pending.lastIndex) {
                         _index.value = existing.toMap()
                         _progress.value = OcrScanProgress(
                             processedCount = i + 1,
@@ -109,6 +112,9 @@ class OcrSearchEngine(private val context: Context) {
                             isRunning = i != pending.lastIndex,
                             indexedCount = existing.size,
                         )
+                    }
+                    if ((i + 1) % 12 == 0) {
+                        persistIndex(existing)
                     }
                 }
 

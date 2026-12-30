@@ -436,8 +436,12 @@ fun DocumentScanDialog(
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    var useBw by remember { mutableStateOf(true) }
-    val preview = if (useBw) result.enhancedBwBitmap else result.croppedBitmap
+    var enhanceMode by remember { mutableStateOf(com.amoled.gallery.phase2.DocEnhanceMode.MAGIC_COLOR) }
+    val preview = when (enhanceMode) {
+        com.amoled.gallery.phase2.DocEnhanceMode.ORIGINAL -> result.croppedBitmap
+        com.amoled.gallery.phase2.DocEnhanceMode.MAGIC_COLOR -> result.magicColorBitmap
+        com.amoled.gallery.phase2.DocEnhanceMode.BW_CRISP -> result.enhancedBwBitmap
+    }
 
     fun copyText(label: String, text: String) {
         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -449,22 +453,23 @@ fun DocumentScanDialog(
         onDismissRequest = onDismiss,
         containerColor = AmoledPalette.SurfaceContainer,
         title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Doc Crop & OCR", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = if (useBw) "Crisp B&W" else "Color",
-                    style = MonoSmTextStyle,
-                    color = AmoledPalette.Primary,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(AmoledPalette.PrimaryContainer)
-                        .clickable { useBw = !useBw }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AI Document Scan", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    com.amoled.gallery.phase2.DocEnhanceMode.entries.forEach { mode ->
+                        val selected = enhanceMode == mode
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                                .clickable { enhanceMode = mode }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
             }
         },
         text = {
@@ -472,7 +477,7 @@ fun DocumentScanDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(155.dp)
+                        .height(170.dp)
                         .clip(RoundedCornerShape(AmoledRadius.Sm))
                         .background(AmoledPalette.Scrim)
                         .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm)),
@@ -480,15 +485,15 @@ fun DocumentScanDialog(
                 ) {
                     Image(
                         bitmap = preview.asImageBitmap(),
-                        contentDescription = "Cropped document preview",
+                        contentDescription = "Deskewed document preview",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().padding(6.dp),
                     )
                 }
                 Text(
-                    text = "Crop area: ${result.detectedBoundsFraction} · ${result.extractedLines.size} line(s)",
+                    text = "${result.detectedBoundsFraction} · ${result.extractedLines.size} line(s)",
                     style = MonoSmTextStyle,
-                    color = AmoledPalette.OnSurfaceVariant,
+                    color = if (result.wasDeskewed) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
                 )
                 Box(
                     modifier = Modifier

@@ -458,6 +458,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _activeTab.value = tab
         _destination.value = GalleryDestination.Shell
         clearSelection()
+        if (tab == StartupTab.MEMORIES) {
+            triggerAutoOcrIfNeeded()
+        }
     }
 
     fun openSettings() = pushDestination(GalleryDestination.Settings)
@@ -590,7 +593,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun toggleSearch() {
         val next = !_searchOpen.value
         _searchOpen.value = next
-        if (!next) _searchFilters.value = SearchFilterState()
+        if (next) {
+            triggerAutoOcrIfNeeded()
+        } else {
+            _searchFilters.value = SearchFilterState()
+        }
     }
 
     fun closeSearch() {
@@ -952,10 +959,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         faceScanJob?.cancel()
         faceScanJob = viewModelScope.launch {
-            aiScanMutex.withLock {
-                if (!silent) {
-                    emitMessage(if (forceReIndex) "Re-indexing faces with pose alignment..." else "Scanning ${imageUris.size} photos...")
-                }
+            if (!silent) {
+                emitMessage(if (forceReIndex) "Re-indexing faces with identity alignment..." else "Scanning ${imageUris.size} photos...")
+            }
+            try {
                 val result = if (forceReIndex) faceEngine.reIndexLibrary(imageUris) else faceEngine.scanLibrary(imageUris)
                 if (!silent) {
                     when (result) {
@@ -964,6 +971,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         is Phase2Result.NotImplemented -> emitMessage(result.detail)
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (!silent) emitMessage("Face scan error: ${e.message ?: "Unknown"}")
             }
         }
     }
@@ -1019,10 +1030,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun scanOcrNow() {
-        val engine = ocrEngine ?: return
+    private fun ocrCandidates(): List<Uri> {
         val currentSettings = settings.value
-        val candidates = _allMedia.value
+        return _allMedia.value
             .filter { !it.isVideo && !SmartCollectionsEngine.isTrashed(it, currentSettings) }
             .filterNot { currentSettings.hiddenAlbumIds.contains(it.bucketId) && !currentSettings.showHiddenAlbums }
             .sortedByDescending { item ->
@@ -1034,17 +1044,44 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             .map { it.uri }
+    }
 
+    fun triggerAutoOcrIfNeeded() {
+        val engine = ocrEngine ?: return
+        if (ocrScanJob?.isActive == true) return
+        val candidates = ocrCandidates()
+        if (candidates.isEmpty()) return
+        val currentIndex = ocrIndex.value
+        val hasUnindexed = candidates.any { !currentIndex.containsKey(it.toString()) }
+        if (!hasUnindexed) return
+        ocrScanJob = viewModelScope.launch {
+            try {
+                engine.indexPhotos(candidates, maxBatch = 120)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Non-fatal silent background indexing
+            }
+        }
+    }
+
+    fun scanOcrNow() {
+        val engine = ocrEngine ?: return
+        val candidates = ocrCandidates()
         if (candidates.isEmpty()) { emitMessage("No photos to scan for text"); return }
         ocrScanJob?.cancel()
         ocrScanJob = viewModelScope.launch {
-            aiScanMutex.withLock {
-                emitMessage("Indexing text on-device (OCR)...")
+            emitMessage("Indexing text on-device (OCR)...")
+            try {
                 when (val res = engine.indexPhotos(candidates)) {
                     is Phase2Result.Success -> emitMessage("OCR indexed ${res.value} photo(s) with text")
                     is Phase2Result.Unavailable -> emitMessage(res.reason)
                     is Phase2Result.NotImplemented -> emitMessage(res.detail)
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                emitMessage("OCR scan failed: ${e.message ?: "Unknown"}")
             }
         }
     }
@@ -1070,11 +1107,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             !it.isVideo && !SmartCollectionsEngine.isTrashed(it, currentSettings) &&
                 (!currentSettings.hiddenAlbumIds.contains(it.bucketId) || currentSettings.showHiddenAlbums)
         }
+        if (photos.isEmpty()) {
+            emitMessage("No photos available to scan yet")
+            return
+        }
         cleanerScanJob?.cancel()
         cleanerScanJob = viewModelScope.launch {
-            aiScanMutex.withLock {
+            try {
                 val report = scanner.scan(photos)
                 emitMessage("Cleaner found ${report.duplicateGroups.size} dup group(s), ${report.blurryItems.size} blurry")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                emitMessage("Cleaner scan failed: ${e.message ?: "Unknown"}")
             }
         }
     }
