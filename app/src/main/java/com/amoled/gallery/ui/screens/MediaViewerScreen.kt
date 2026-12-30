@@ -5,14 +5,29 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
+import android.graphics.PointF
 import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,10 +63,12 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BlurOn
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
@@ -90,14 +107,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,6 +130,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
+import com.amoled.gallery.phase2.ExtractedSticker
+import com.amoled.gallery.phase2.OnDeviceStickerExtractor
+import com.amoled.gallery.phase2.Phase2Result
 import com.amoled.gallery.ui.editor.EditorTool
 import com.amoled.gallery.ui.theme.AmoledPalette
 import com.amoled.gallery.ui.theme.AmoledRadius
@@ -120,8 +145,10 @@ import com.amoled.gallery.video.PlaybackSpeedPresets
 import com.amoled.gallery.video.VideoAspectMode
 import com.amoled.gallery.video.VideoLoopMode
 import com.amoled.gallery.video.VideoTrackOption
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -173,6 +200,7 @@ fun MediaViewerScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showShareMenu by remember { mutableStateOf(false) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
+    var isStickerOverlayOpen by remember { mutableStateOf(false) }
     var isCapturingFrame by remember { mutableStateOf(false) }
     var transientCenterBadge by remember { mutableStateOf<String?>(null) }
 
@@ -257,6 +285,7 @@ fun MediaViewerScreen(
 
     LaunchedEffect(currentItem.uriString) {
         isCurrentPageZoomed = false
+        isStickerOverlayOpen = false
         videoPlaying = false
         videoPositionMs = 0L
         videoDurationMs = currentItem.durationMs
@@ -306,7 +335,7 @@ fun MediaViewerScreen(
     ) {
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = !isCurrentPageZoomed,
+            userScrollEnabled = !isCurrentPageZoomed && !isStickerOverlayOpen,
             key = { index -> items[index].uriString },
             modifier = Modifier.fillMaxSize(),
         ) { page ->
@@ -354,6 +383,14 @@ fun MediaViewerScreen(
                     onZoomChanged = { zoomed ->
                         if (isActive) isCurrentPageZoomed = zoomed
                     },
+                    onStickerOverlayChanged = { open ->
+                        if (isActive) {
+                            isStickerOverlayOpen = open
+                            if (open) chromeVisible = false
+                        }
+                    },
+                    onStickerSaved = onFrameCaptured,
+                    onNotify = onNotify,
                 )
             }
         }
@@ -962,15 +999,52 @@ private fun ZoomablePhotoPage(
     isActive: Boolean,
     onToggleChrome: () -> Unit,
     onZoomChanged: (Boolean) -> Unit,
+    onStickerOverlayChanged: (Boolean) -> Unit = {},
+    onStickerSaved: (Uri) -> Unit = {},
+    onNotify: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val extractor = remember(context.applicationContext) { OnDeviceStickerExtractor(context.applicationContext) }
+
     var scale by remember(item.uriString) { mutableFloatStateOf(1f) }
     var offset by remember(item.uriString) { mutableStateOf(Offset.Zero) }
+    var isExtractingSticker by remember(item.uriString) { mutableStateOf(false) }
+    var liftedSticker by remember(item.uriString) { mutableStateOf<ExtractedSticker?>(null) }
+    var stickerGlowHalo by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
+    var isPerformingAction by remember(item.uriString) { mutableStateOf(false) }
+
+    fun dismissSticker() {
+        val oldSticker = liftedSticker
+        val oldHalo = stickerGlowHalo
+        liftedSticker = null
+        stickerGlowHalo = null
+        isPerformingAction = false
+        onStickerOverlayChanged(false)
+        // Clear state first so Compose stops drawing before recycling
+        scope.launch {
+            delay(180L)
+            if (oldSticker != null && !oldSticker.bitmap.isRecycled) oldSticker.bitmap.recycle()
+            if (oldHalo != null && !oldHalo.isRecycled) oldHalo.recycle()
+        }
+    }
+
+    DisposableEffect(item.uriString) {
+        onDispose {
+            onStickerOverlayChanged(false)
+        }
+    }
 
     LaunchedEffect(isActive) {
         if (!isActive) {
             scale = 1f
             offset = Offset.Zero
             onZoomChanged(false)
+            if (liftedSticker != null || isExtractingSticker) {
+                isExtractingSticker = false
+                dismissSticker()
+            }
         }
     }
 
@@ -978,13 +1052,25 @@ private fun ZoomablePhotoPage(
         onZoomChanged(scale > 1.02f)
     }
 
+    BackHandler(enabled = liftedSticker != null || isExtractingSticker) {
+        if (isExtractingSticker) {
+            isExtractingSticker = false
+            onStickerOverlayChanged(false)
+        } else {
+            dismissSticker()
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(item.uriString) {
                 detectTapGestures(
-                    onTap = { onToggleChrome() },
+                    onTap = {
+                        if (liftedSticker != null) dismissSticker() else onToggleChrome()
+                    },
                     onDoubleTap = {
+                        if (liftedSticker != null) return@detectTapGestures
                         if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
@@ -992,9 +1078,41 @@ private fun ZoomablePhotoPage(
                             scale = 2.5f
                         }
                     },
+                    onLongPress = { tapOffset ->
+                        if (scale > 1.05f || isExtractingSticker || liftedSticker != null) return@detectTapGestures
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        val normX = (tapOffset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val normY = (tapOffset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        isExtractingSticker = true
+                        onStickerOverlayChanged(true)
+                        scope.launch {
+                            when (val result = extractor.extractAtPoint(item.uri, PointF(normX, normY))) {
+                                is Phase2Result.Success -> {
+                                    val halo = withContext(Dispatchers.Default) {
+                                        buildStickerGlowHalo(result.value.bitmap)
+                                    }
+                                    isExtractingSticker = false
+                                    stickerGlowHalo = halo
+                                    liftedSticker = result.value
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                                is Phase2Result.Unavailable -> {
+                                    isExtractingSticker = false
+                                    onStickerOverlayChanged(false)
+                                    onNotify(result.reason)
+                                }
+                                is Phase2Result.NotImplemented -> {
+                                    isExtractingSticker = false
+                                    onStickerOverlayChanged(false)
+                                    onNotify(result.detail)
+                                }
+                            }
+                        }
+                    },
                 )
             }
-            .pointerInput(item.uriString) {
+            .pointerInput(item.uriString, liftedSticker != null) {
+                if (liftedSticker != null) return@pointerInput
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     do {
@@ -1037,8 +1155,272 @@ private fun ZoomablePhotoPage(
                     translationY = offset.y
                 },
         )
+
+        // Subtle off-main-thread progress pill while lifting subject
+        AnimatedVisibility(
+            visible = isExtractingSticker,
+            enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.92f),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.92f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(AmoledPalette.Scrim.copy(alpha = 0.86f))
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.65f), CircleShape)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = AmoledPalette.Primary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "Lifting subject...",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = AmoledPalette.OnSurface,
+                )
+            }
+        }
+
+        // Lifted AI sticker overlay with glowing shimmer contour outline + floating pill menu
+        val activeSticker = liftedSticker
+        AnimatedVisibility(
+            visible = activeSticker != null && !activeSticker.bitmap.isRecycled,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+        ) {
+            val sticker = activeSticker ?: return@AnimatedVisibility
+            val infiniteTransition = rememberInfiniteTransition(label = "sticker_shimmer")
+            val glowAlpha by infiniteTransition.animateFloat(
+                initialValue = 0.45f,
+                targetValue = 0.95f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(1050, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "sticker_glow_alpha",
+            )
+            val pulseScale by infiniteTransition.animateFloat(
+                initialValue = 1.015f,
+                targetValue = 1.045f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(1400, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "sticker_float_scale",
+            )
+            val popScale by animateFloatAsState(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.68f, stiffness = 360f),
+                label = "sticker_pop",
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .clickable(onClick = ::dismissSticker),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    modifier = Modifier.padding(horizontal = 24.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .padding(top = 48.dp)
+                            .graphicsLayer {
+                                val s = popScale * pulseScale
+                                scaleX = s
+                                scaleY = s
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val halo = stickerGlowHalo
+                        if (halo != null && !halo.isRecycled) {
+                            Image(
+                                bitmap = halo.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                colorFilter = ColorFilter.tint(AmoledPalette.Primary, BlendMode.SrcIn),
+                                modifier = Modifier
+                                    .fillMaxWidth(0.84f)
+                                    .height(340.dp)
+                                    .graphicsLayer { alpha = glowAlpha },
+                            )
+                        }
+                        if (!sticker.bitmap.isRecycled) {
+                            Image(
+                                bitmap = sticker.bitmap.asImageBitmap(),
+                                contentDescription = "Extracted subject sticker",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.82f)
+                                    .height(332.dp)
+                                    .clickable(onClick = {}),
+                            )
+                        }
+                    }
+
+                    // Floating glass pill menu: Copy Sticker · Share · Save PNG
+                    Row(
+                        modifier = Modifier
+                            .navigationBarsPadding()
+                            .padding(bottom = 24.dp)
+                            .clip(CircleShape)
+                            .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.94f))
+                            .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.55f), CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        StickerPillAction(
+                            icon = Icons.Outlined.ContentCopy,
+                            label = "Copy Sticker",
+                            highlighted = true,
+                            enabled = !isPerformingAction,
+                            onClick = {
+                                scope.launch {
+                                    isPerformingAction = true
+                                    when (val res = extractor.copyStickerToClipboard(sticker)) {
+                                        is Phase2Result.Success -> {
+                                            onNotify("Sticker copied to clipboard")
+                                            dismissSticker()
+                                        }
+                                        is Phase2Result.Unavailable -> {
+                                            isPerformingAction = false
+                                            onNotify(res.reason)
+                                        }
+                                        is Phase2Result.NotImplemented -> {
+                                            isPerformingAction = false
+                                            onNotify(res.detail)
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        StickerPillAction(
+                            icon = Icons.Outlined.Share,
+                            label = "Share",
+                            enabled = !isPerformingAction,
+                            onClick = {
+                                scope.launch {
+                                    isPerformingAction = true
+                                    extractor.shareSticker(sticker)
+                                        .onFailure { onNotify("Share failed: ${it.message ?: "Error"}") }
+                                    isPerformingAction = false
+                                }
+                            },
+                        )
+                        StickerPillAction(
+                            icon = Icons.Outlined.Download,
+                            label = "Save PNG",
+                            enabled = !isPerformingAction,
+                            onClick = {
+                                scope.launch {
+                                    isPerformingAction = true
+                                    extractor.saveStickerToGallery(sticker)
+                                        .onSuccess { uri ->
+                                            onNotify("Saved sticker PNG to Pictures/Gallary")
+                                            onStickerSaved(uri)
+                                            dismissSticker()
+                                        }
+                                        .onFailure {
+                                            isPerformingAction = false
+                                            onNotify("Save failed: ${it.message ?: "Error"}")
+                                        }
+                                }
+                            },
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = AmoledPalette.Primary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Tap outside to dismiss",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmoledPalette.OnSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
+
+@Composable
+private fun StickerPillAction(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (highlighted) AmoledPalette.Primary else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (highlighted) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (highlighted) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+            maxLines = 1,
+        )
+    }
+}
+
+private fun buildStickerGlowHalo(sticker: Bitmap): Bitmap? = runCatching {
+    val maxSide = 480f
+    val scale = (maxSide / maxOf(sticker.width, sticker.height).coerceAtLeast(1)).coerceAtMost(1f)
+    val w = (sticker.width * scale).toInt().coerceAtLeast(1)
+    val h = (sticker.height * scale).toInt().coerceAtLeast(1)
+    val scaled = if (w != sticker.width || h != sticker.height) {
+        Bitmap.createScaledBitmap(sticker, w, h, true)
+    } else sticker
+    val alphaMask = scaled.extractAlpha()
+    if (scaled !== sticker) scaled.recycle()
+
+    val pad = 22
+    val halo = Bitmap.createBitmap(w + pad * 2, h + pad * 2, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(halo)
+    val glowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        maskFilter = BlurMaskFilter(14f, BlurMaskFilter.Blur.NORMAL)
+    }
+    canvas.drawBitmap(alphaMask, pad.toFloat(), pad.toFloat(), glowPaint)
+    val crispPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        alpha = 200
+    }
+    canvas.drawBitmap(alphaMask, pad.toFloat(), pad.toFloat(), crispPaint)
+    alphaMask.recycle()
+    halo
+}.getOrNull()
 
 @Composable
 private fun MediaInspectorSheetContent(

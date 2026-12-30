@@ -62,22 +62,23 @@ object PrivacyBlurRenderer {
         // 2. Generate redacted full-frame layer (fast downscale/upscale for low-RAM speed)
         val factor = when (mode) {
             PrivacyBlurMode.PIXELATE -> (14 + (strength.coerceIn(0f, 1f) * 38f).toInt()).coerceIn(12, 64)
-            PrivacyBlurMode.BLUR -> (10 + (strength.coerceIn(0f, 1f) * 26f).toInt()).coerceIn(8, 42)
+            PrivacyBlurMode.BLUR,
+            PrivacyBlurMode.AUTO_PORTRAIT -> portraitBlurFactor(strength)
         }
         val smallW = max(8, w / factor)
         val smallH = max(8, h / factor)
-        val downscaled = Bitmap.createScaledBitmap(mutable, smallW, smallH, mode == PrivacyBlurMode.BLUR)
-        val softened = if (mode == PrivacyBlurMode.BLUR) {
+        val downscaled = Bitmap.createScaledBitmap(mutable, smallW, smallH, mode != PrivacyBlurMode.PIXELATE)
+        val softened = if (mode != PrivacyBlurMode.PIXELATE) {
             val blurredSmall = boxBlurOnce(downscaled)
             downscaled.recycle()
             blurredSmall
         } else {
             downscaled
         }
-        val redactedLayer = Bitmap.createScaledBitmap(softened, w, h, mode == PrivacyBlurMode.BLUR)
+        val redactedLayer = Bitmap.createScaledBitmap(softened, w, h, mode != PrivacyBlurMode.PIXELATE)
         softened.recycle()
 
-        // 3. Composite redactedLayer strictly through mask using SRC_IN
+        // 3. Composite redactedLayer strictly through mask using DST_IN
         val maskedRedaction = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val compCanvas = Canvas(maskedRedaction)
         compCanvas.drawBitmap(redactedLayer, 0f, 0f, null)
@@ -92,6 +93,52 @@ object PrivacyBlurRenderer {
         finalCanvas.drawBitmap(maskedRedaction, 0f, 0f, null)
         maskedRedaction.recycle()
         return mutable
+    }
+
+    /**
+     * Pure-Kotlin blur downscale factor curve for Auto Portrait / Gaussian bokeh (JVM unit-testable).
+     */
+    fun portraitBlurFactor(strength: Float): Int {
+        return (4 + (strength.coerceIn(0f, 1f) * 26f).toInt()).coerceIn(4, 30)
+    }
+
+    /**
+     * Applies smooth multi-pass bokeh/Gaussian blur to the background while keeping
+     * the segmented foreground subject ([subjectCutout] with feathered alpha) razor crisp.
+     */
+    fun applyAutoPortraitBlur(
+        source: Bitmap,
+        subjectCutout: Bitmap,
+        strength: Float,
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        val factor = portraitBlurFactor(strength)
+        val smallW = max(12, w / factor)
+        val smallH = max(12, h / factor)
+
+        // Multi-pass box blur at reduced scale approximates smooth creamy Gaussian bokeh fast
+        val down = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+        val pass1 = boxBlurOnce(down)
+        if (down !== source) down.recycle()
+        val pass2 = boxBlurOnce(pass1)
+        pass1.recycle()
+        val bokehBg = Bitmap.createScaledBitmap(pass2, w, h, true)
+        pass2.recycle()
+
+        val out = bokehBg.copy(Bitmap.Config.ARGB_8888, true)
+        bokehBg.recycle()
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        val alignedSubject = if (subjectCutout.width != w || subjectCutout.height != h) {
+            Bitmap.createScaledBitmap(subjectCutout, w, h, true)
+        } else {
+            subjectCutout
+        }
+        canvas.drawBitmap(alignedSubject, 0f, 0f, paint)
+        if (alignedSubject !== subjectCutout) alignedSubject.recycle()
+        return out
     }
 
     private fun boxBlurOnce(src: Bitmap): Bitmap {

@@ -16,6 +16,7 @@ enum class EditorTool(val label: String) {
 }
 
 enum class PrivacyBlurMode(val label: String) {
+    AUTO_PORTRAIT("Auto Portrait"),
     PIXELATE("Pixelate"),
     BLUR("Blur"),
 }

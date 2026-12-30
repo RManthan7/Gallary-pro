@@ -24,6 +24,18 @@ class TfliteSegmentationEngine(context: Context) {
     private var deeplabInterpreter: Interpreter? = null
     private val lock = Any()
 
+    // Reusable direct buffers & scratch arrays to avoid multi-MB allocations per call
+    private var selfieInBuf: ByteBuffer? = null
+    private var selfieOutBuf: ByteBuffer? = null
+    private var selfiePixels: IntArray? = null
+    private var selfieMask: FloatArray? = null
+
+    private var deeplabInBuf: ByteBuffer? = null
+    private var deeplabOutBuf: ByteBuffer? = null
+    private var deeplabPixels: IntArray? = null
+    private var deeplabMask: FloatArray? = null
+    private var deeplabLogits: FloatArray? = null
+
     init {
         selfieInterpreter = loadInterpreter(context, "models/selfie_segmenter.tflite")
         deeplabInterpreter = loadInterpreter(context, "models/deeplab_v3.tflite")
@@ -31,6 +43,14 @@ class TfliteSegmentationEngine(context: Context) {
 
     val isSelfieReady: Boolean get() = selfieInterpreter != null
     val isDeepLabReady: Boolean get() = deeplabInterpreter != null
+
+    private fun ensureDirectBuffer(existing: ByteBuffer?, byteSize: Int): ByteBuffer {
+        if (existing != null && existing.capacity() >= byteSize) {
+            existing.clear()
+            return existing
+        }
+        return ByteBuffer.allocateDirect(byteSize).order(ByteOrder.nativeOrder())
+    }
 
     private fun loadInterpreter(context: Context, assetPath: String): Interpreter? {
         return runCatching {
@@ -89,12 +109,13 @@ class TfliteSegmentationEngine(context: Context) {
         val inShape = interp.getInputTensor(0).shape() // [1, H, W, 3]
         val h = inShape[1]
         val w = inShape[2]
+        val count = w * h
         val scaled = Bitmap.createScaledBitmap(source, w, h, true)
-        val px = IntArray(w * h)
+        val px = selfiePixels?.takeIf { it.size == count } ?: IntArray(count).also { selfiePixels = it }
         scaled.getPixels(px, 0, w, 0, 0, w, h)
         if (scaled !== source) scaled.recycle()
 
-        val inBuf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder())
+        val inBuf = ensureDirectBuffer(selfieInBuf, count * 3 * 4).also { selfieInBuf = it }
         for (c in px) {
             inBuf.putFloat(Color.red(c) / 255f)
             inBuf.putFloat(Color.green(c) / 255f)
@@ -104,12 +125,12 @@ class TfliteSegmentationEngine(context: Context) {
 
         val outShape = interp.getOutputTensor(0).shape() // [1, H, W, 1] or [1, H, W]
         val channels = if (outShape.size >= 4) outShape[3] else 1
-        val outBuf = ByteBuffer.allocateDirect(w * h * channels * 4).order(ByteOrder.nativeOrder())
+        val outBuf = ensureDirectBuffer(selfieOutBuf, count * channels * 4).also { selfieOutBuf = it }
         interp.run(inBuf, outBuf)
         outBuf.rewind()
 
-        val mask = FloatArray(w * h)
-        for (i in 0 until w * h) {
+        val mask = selfieMask?.takeIf { it.size == count } ?: FloatArray(count).also { selfieMask = it }
+        for (i in 0 until count) {
             val raw = outBuf.float
             for (ch in 1 until channels) outBuf.float
             mask[i] = raw.coerceIn(0f, 1f)
@@ -121,12 +142,13 @@ class TfliteSegmentationEngine(context: Context) {
         val inShape = interp.getInputTensor(0).shape() // [1, 257, 257, 3]
         val h = inShape[1]
         val w = inShape[2]
+        val count = w * h
         val scaled = Bitmap.createScaledBitmap(source, w, h, true)
-        val px = IntArray(w * h)
+        val px = deeplabPixels?.takeIf { it.size == count } ?: IntArray(count).also { deeplabPixels = it }
         scaled.getPixels(px, 0, w, 0, 0, w, h)
         if (scaled !== source) scaled.recycle()
 
-        val inBuf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder())
+        val inBuf = ensureDirectBuffer(deeplabInBuf, count * 3 * 4).also { deeplabInBuf = it }
         for (c in px) {
             inBuf.putFloat((Color.red(c) - 127.5f) / 127.5f)
             inBuf.putFloat((Color.green(c) - 127.5f) / 127.5f)
@@ -136,13 +158,13 @@ class TfliteSegmentationEngine(context: Context) {
 
         val outShape = interp.getOutputTensor(0).shape() // [1, 257, 257, 21]
         val classes = if (outShape.size >= 4) outShape[3] else 21
-        val outBuf = ByteBuffer.allocateDirect(w * h * classes * 4).order(ByteOrder.nativeOrder())
+        val outBuf = ensureDirectBuffer(deeplabOutBuf, count * classes * 4).also { deeplabOutBuf = it }
         interp.run(inBuf, outBuf)
         outBuf.rewind()
 
-        val mask = FloatArray(w * h)
-        val logits = FloatArray(classes)
-        for (i in 0 until w * h) {
+        val mask = deeplabMask?.takeIf { it.size == count } ?: FloatArray(count).also { deeplabMask = it }
+        val logits = deeplabLogits?.takeIf { it.size == classes } ?: FloatArray(classes).also { deeplabLogits = it }
+        for (i in 0 until count) {
             var maxL = -Float.MAX_VALUE
             for (ch in 0 until classes) {
                 val v = outBuf.float

@@ -74,6 +74,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -182,6 +183,13 @@ fun EditorScreen(
     val bitmapUndoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
     val bitmapRedoStack = remember(item.uriString) { mutableStateListOf<Bitmap?>() }
 
+    // Auto Portrait (AI Background Blur) cached state for instant slider preview
+    var portraitBaseCache by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
+    var portraitCutoutCache by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
+    var portraitPreviewBitmap by remember(item.uriString) { mutableStateOf<Bitmap?>(null) }
+    var isSegmentingPortrait by remember(item.uriString) { mutableStateOf(false) }
+    var portraitEngineLabel by remember(item.uriString) { mutableStateOf("") }
+
     // Sketch-to-Image studio state
     var sketchStyle by remember(item.uriString) { mutableStateOf(SketchStyle.NEON_AMOLED) }
     var sketchPrompt by remember(item.uriString) { mutableStateOf("") }
@@ -200,9 +208,73 @@ fun EditorScreen(
     var promptVariationSeed by remember { mutableIntStateOf(0) }
     var docScanResult by remember { mutableStateOf<DocumentScanResult?>(null) }
 
-    val hasUnsavedChanges = state.hasVisualEdits || workingBaseBitmap != null
+    val hasUnsavedChanges = state.hasVisualEdits || workingBaseBitmap != null || portraitPreviewBitmap != null
     LaunchedEffect(hasUnsavedChanges) {
         onUnsavedChangesChanged(hasUnsavedChanges)
+    }
+
+    // Release cached Auto Portrait bitmaps cleanly when leaving Editor
+    DisposableEffect(item.uriString) {
+        onDispose {
+            val base = portraitBaseCache
+            val cutout = portraitCutoutCache
+            val preview = portraitPreviewBitmap
+            if (base != null && base !== workingBaseBitmap && !base.isRecycled) base.recycle()
+            if (cutout != null && cutout !== workingBaseBitmap && !cutout.isRecycled) cutout.recycle()
+            if (preview != null && preview !== workingBaseBitmap && !preview.isRecycled) preview.recycle()
+        }
+    }
+
+    // Run subject segmentation once on background dispatcher when entering Auto Portrait mode
+    LaunchedEffect(state.activeTool, state.privacyBlurMode, workingBaseBitmap, item.uriString) {
+        if (item.isVideo || state.activeTool != EditorTool.BLUR || state.privacyBlurMode != PrivacyBlurMode.AUTO_PORTRAIT) {
+            return@LaunchedEffect
+        }
+        if (portraitCutoutCache != null && portraitBaseCache != null) return@LaunchedEffect
+        isSegmentingPortrait = true
+        try {
+            val base = withContext(Dispatchers.IO) {
+                workingBaseBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: HeifConverter.decodeBoundedBitmap(context, item.uri, maxSide = 1280)
+            } ?: throw IllegalStateException("Could not decode image")
+            val segOutput = com.amoled.gallery.phase2.OnDeviceSegmenter.segmentForegroundDetailed(
+                context = context,
+                imageUri = item.uri,
+                sourceBitmapOverride = base,
+            )
+            val oldBase = portraitBaseCache
+            val oldCutout = portraitCutoutCache
+            portraitBaseCache = base
+            portraitCutoutCache = segOutput.bitmap
+            portraitEngineLabel = segOutput.engineLabel
+            if (oldBase != null && oldBase !== base && !oldBase.isRecycled) oldBase.recycle()
+            if (oldCutout != null && oldCutout !== segOutput.bitmap && !oldCutout.isRecycled) oldCutout.recycle()
+        } catch (e: Exception) {
+            onNotify("Auto Portrait failed: ${e.message ?: "Error"}")
+        } finally {
+            isSegmentingPortrait = false
+        }
+    }
+
+    // Instant debounced live bokeh preview while sliding Power
+    LaunchedEffect(portraitBaseCache, portraitCutoutCache, state.blurIntensity, state.activeTool, state.privacyBlurMode) {
+        val base = portraitBaseCache ?: return@LaunchedEffect
+        val cutout = portraitCutoutCache ?: return@LaunchedEffect
+        if (base.isRecycled || cutout.isRecycled) return@LaunchedEffect
+        if (state.activeTool != EditorTool.BLUR || state.privacyBlurMode != PrivacyBlurMode.AUTO_PORTRAIT) {
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(40L)
+        val preview = withContext(Dispatchers.Default) {
+            PrivacyBlurRenderer.applyAutoPortraitBlur(
+                source = base,
+                subjectCutout = cutout,
+                strength = state.blurIntensity,
+            )
+        }
+        val old = portraitPreviewBitmap
+        portraitPreviewBitmap = preview
+        if (old != null && old !== preview && old !== workingBaseBitmap && !old.isRecycled) old.recycle()
     }
 
     val colorMatrixArray = remember(state.brightness, state.contrast, state.saturation, state.temperature) {
@@ -386,7 +458,40 @@ fun EditorScreen(
         }
     }
 
+    fun resetAutoPortrait() {
+        val oldBase = portraitBaseCache
+        val oldCutout = portraitCutoutCache
+        val oldPreview = portraitPreviewBitmap
+        portraitBaseCache = null
+        portraitCutoutCache = null
+        portraitPreviewBitmap = null
+        portraitEngineLabel = ""
+        if (oldBase != null && oldBase !== workingBaseBitmap && !oldBase.isRecycled) oldBase.recycle()
+        if (oldCutout != null && oldCutout !== workingBaseBitmap && !oldCutout.isRecycled) oldCutout.recycle()
+        if (oldPreview != null && oldPreview !== workingBaseBitmap && !oldPreview.isRecycled) oldPreview.recycle()
+    }
+
+    fun applyAutoPortrait() {
+        val preview = portraitPreviewBitmap
+        if (item.isVideo || preview == null || preview.isRecycled || isProcessingAi) return
+        val oldBase = portraitBaseCache
+        val oldCutout = portraitCutoutCache
+        bitmapUndoStack.add(workingBaseBitmap)
+        bitmapRedoStack.clear()
+        workingBaseBitmap = preview
+        portraitPreviewBitmap = null
+        portraitBaseCache = null
+        portraitCutoutCache = null
+        if (oldBase != null && oldBase !== preview && !oldBase.isRecycled) oldBase.recycle()
+        if (oldCutout != null && oldCutout !== preview && !oldCutout.isRecycled) oldCutout.recycle()
+        onNotify("Auto Portrait blur applied — hold image to compare")
+    }
+
     fun applyPrivacyBlur() {
+        if (state.privacyBlurMode == PrivacyBlurMode.AUTO_PORTRAIT) {
+            applyAutoPortrait()
+            return
+        }
         if (item.isVideo || state.blurStrokes.isEmpty() || isProcessingAi) return
         scope.launch {
             isProcessingAi = true
@@ -591,7 +696,16 @@ fun EditorScreen(
                             }
                         }
 
-                    val baseOverride = if (isComparingOriginal) null else workingBaseBitmap
+                    val isAutoPortraitPreviewActive = !isComparingOriginal &&
+                        state.activeTool == EditorTool.BLUR &&
+                        state.privacyBlurMode == PrivacyBlurMode.AUTO_PORTRAIT &&
+                        portraitPreviewBitmap != null &&
+                        portraitPreviewBitmap?.isRecycled == false
+                    val baseOverride = when {
+                        isComparingOriginal -> null
+                        isAutoPortraitPreviewActive -> portraitPreviewBitmap
+                        else -> workingBaseBitmap
+                    }
                     val activeFilter = if (isComparingOriginal) null else ColorFilter.colorMatrix(ColorMatrix(colorMatrixArray))
 
                     if (baseOverride != null) {
@@ -619,8 +733,8 @@ fun EditorScreen(
                     }
 
                     // Touch layer: Draw/Erase strokes OR press-and-hold Before/After compare
-                    val touchModifier = when (state.activeTool) {
-                        EditorTool.DRAW -> Modifier.pointerInput(
+                    val touchModifier = when {
+                        state.activeTool == EditorTool.DRAW -> Modifier.pointerInput(
                             state.activeTool, state.brushColor, state.brushStyle, state.brushWidthFraction,
                         ) {
                             detectDragGestures(
@@ -653,7 +767,7 @@ fun EditorScreen(
                             )
                         }
 
-                        EditorTool.BLUR -> Modifier.pointerInput(state.activeTool, state.blurBrushWidthFraction) {
+                        state.activeTool == EditorTool.BLUR && state.privacyBlurMode != PrivacyBlurMode.AUTO_PORTRAIT -> Modifier.pointerInput(state.activeTool, state.blurBrushWidthFraction) {
                             detectDragGestures(
                                 onDragStart = { offset ->
                                     activeBlurPoints.clear()
@@ -684,7 +798,7 @@ fun EditorScreen(
                             )
                         }
 
-                        EditorTool.ERASE -> Modifier.pointerInput(state.activeTool, state.eraseBrushWidthFraction) {
+                        state.activeTool == EditorTool.ERASE -> Modifier.pointerInput(state.activeTool, state.eraseBrushWidthFraction) {
                             detectDragGestures(
                                 onDragStart = { offset ->
                                     activeErasePoints.clear()
@@ -759,10 +873,12 @@ fun EditorScreen(
                             if (activeStrokePoints.size >= 2) {
                                 drawSmoothStroke(activeStrokePoints, state.brushColor, state.brushStyle.alpha, state.brushWidthFraction * state.brushStyle.widthMultiplier)
                             }
-                            val blurPreviewColor = if (state.privacyBlurMode == PrivacyBlurMode.PIXELATE) AmoledPalette.Primary else Color(0xFFB388FF)
-                            state.blurStrokes.forEach { drawSmoothStroke(it.points, blurPreviewColor, 0.55f, it.strokeWidthFraction) }
-                            if (activeBlurPoints.size >= 2) {
-                                drawSmoothStroke(activeBlurPoints, blurPreviewColor, 0.55f, state.blurBrushWidthFraction)
+                            if (state.privacyBlurMode != PrivacyBlurMode.AUTO_PORTRAIT) {
+                                val blurPreviewColor = if (state.privacyBlurMode == PrivacyBlurMode.PIXELATE) AmoledPalette.Primary else Color(0xFFB388FF)
+                                state.blurStrokes.forEach { drawSmoothStroke(it.points, blurPreviewColor, 0.55f, it.strokeWidthFraction) }
+                                if (activeBlurPoints.size >= 2) {
+                                    drawSmoothStroke(activeBlurPoints, blurPreviewColor, 0.55f, state.blurBrushWidthFraction)
+                                }
                             }
                             state.eraseStrokes.forEach { drawSmoothStroke(it.points, AmoledPalette.Error, 0.55f, it.strokeWidthFraction) }
                             if (activeErasePoints.size >= 2) {
@@ -938,8 +1054,12 @@ fun EditorScreen(
                         state = state,
                         canUndo = state.blurStrokes.isNotEmpty() || bitmapUndoStack.isNotEmpty(),
                         canRedo = blurRedoStack.isNotEmpty() || bitmapRedoStack.isNotEmpty(),
+                        isSegmentingPortrait = isSegmentingPortrait,
+                        portraitReady = portraitPreviewBitmap != null,
+                        portraitEngineLabel = portraitEngineLabel,
                         onUpdate = { state = it },
                         onApplyBlur = ::applyPrivacyBlur,
+                        onResetPortrait = ::resetAutoPortrait,
                         onUndo = {
                             if (state.blurStrokes.isNotEmpty()) {
                                 blurRedoStack.add(state.blurStrokes.last())
@@ -958,8 +1078,12 @@ fun EditorScreen(
                             }
                         },
                         onClear = {
-                            blurRedoStack.clear()
-                            state = state.copy(blurStrokes = emptyList())
+                            if (state.privacyBlurMode == PrivacyBlurMode.AUTO_PORTRAIT) {
+                                resetAutoPortrait()
+                            } else {
+                                blurRedoStack.clear()
+                                state = state.copy(blurStrokes = emptyList())
+                            }
                         },
                     )
 
@@ -1626,8 +1750,12 @@ private fun CompactBlurDock(
     state: EditorState,
     canUndo: Boolean,
     canRedo: Boolean,
+    isSegmentingPortrait: Boolean,
+    portraitReady: Boolean,
+    portraitEngineLabel: String,
     onUpdate: (EditorState) -> Unit,
     onApplyBlur: () -> Unit,
+    onResetPortrait: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onClear: () -> Unit,
@@ -1636,24 +1764,31 @@ private fun CompactBlurDock(
         Text("Privacy Blur works on photos. Use Frame PNG in Viewer to blur a frame.", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
         return
     }
+    val isAutoPortrait = state.privacyBlurMode == PrivacyBlurMode.AUTO_PORTRAIT
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 PrivacyBlurMode.entries.forEach { mode ->
                     val selected = state.privacyBlurMode == mode
                     Text(
                         text = mode.label,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+                        maxLines = 1,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
                             .clickable { onUpdate(state.copy(privacyBlurMode = mode)) }
-                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
             }
@@ -1664,8 +1799,10 @@ private fun CompactBlurDock(
                 IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo", tint = if (canRedo) AmoledPalette.OnSurface else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
                 }
-                IconButton(onClick = onClear, enabled = state.blurStrokes.isNotEmpty(), modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear", tint = if (state.blurStrokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
+                if (!isAutoPortrait) {
+                    IconButton(onClick = onClear, enabled = state.blurStrokes.isNotEmpty(), modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear", tint = if (state.blurStrokes.isNotEmpty()) AmoledPalette.Error else AmoledPalette.Outline, modifier = Modifier.size(17.dp))
+                    }
                 }
             }
         }
@@ -1674,41 +1811,96 @@ private fun CompactBlurDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("Size", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurfaceVariant)
-            Slider(
-                value = state.blurBrushWidthFraction,
-                onValueChange = { onUpdate(state.copy(blurBrushWidthFraction = it)) },
-                valueRange = 0.025f..0.11f,
-                colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh),
-                modifier = Modifier.weight(1f).height(26.dp),
-            )
+            if (!isAutoPortrait) {
+                Text("Size", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurfaceVariant)
+                Slider(
+                    value = state.blurBrushWidthFraction,
+                    onValueChange = { onUpdate(state.copy(blurBrushWidthFraction = it)) },
+                    valueRange = 0.025f..0.11f,
+                    colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh),
+                    modifier = Modifier.weight(1f).height(26.dp),
+                )
+            }
             Text("Power", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurfaceVariant)
             Slider(
                 value = state.blurIntensity,
                 onValueChange = { onUpdate(state.copy(blurIntensity = it)) },
-                valueRange = 0.2f..1f,
+                valueRange = if (isAutoPortrait) 0.1f..1f else 0.2f..1f,
                 colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh),
-                modifier = Modifier.weight(0.8f).height(26.dp),
+                modifier = Modifier.weight(if (isAutoPortrait) 1f else 0.8f).height(26.dp),
             )
+            if (isAutoPortrait) {
+                Text(
+                    text = "${(state.blurIntensity * 100).toInt()}%",
+                    style = MonoSmTextStyle,
+                    color = AmoledPalette.Primary,
+                )
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Brush faces, plates, or text to redact",
-                style = MaterialTheme.typography.bodySmall,
-                color = AmoledPalette.OnSurfaceVariant,
-            )
-            Button(
-                onClick = onApplyBlur,
-                enabled = state.blurStrokes.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(15.dp))
-                Text(" Apply", style = MaterialTheme.typography.labelMedium)
+            if (isAutoPortrait) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (isSegmentingPortrait) {
+                        CircularProgressIndicator(
+                            color = AmoledPalette.Primary,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isSegmentingPortrait -> "Segmenting subject..."
+                            portraitReady && portraitEngineLabel.isNotBlank() -> "$portraitEngineLabel · Hold to compare"
+                            portraitReady -> "Ready · Hold to compare"
+                            else -> "Tap Reset to retry AI"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmoledPalette.OnSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onResetPortrait,
+                        enabled = !isSegmentingPortrait && portraitReady,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Reset", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurface)
+                    }
+                    Button(
+                        onClick = onApplyBlur,
+                        enabled = !isSegmentingPortrait && portraitReady,
+                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Text(" Apply", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            } else {
+                Text(
+                    text = "Brush faces, plates, or text to redact",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmoledPalette.OnSurfaceVariant,
+                )
+                Button(
+                    onClick = onApplyBlur,
+                    enabled = state.blurStrokes.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Text(" Apply", style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
     }

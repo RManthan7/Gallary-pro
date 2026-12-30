@@ -77,16 +77,29 @@ object OnDeviceSegmenter {
         context: Context,
         imageUri: Uri,
         focusPoint: PointF? = null,
+        sourceBitmapOverride: Bitmap? = null,
     ): SegmentationOutput = withContext(Dispatchers.IO) {
-        val decoded = HeifConverter.decodeBoundedBitmap(context, imageUri, maxSide = 1280)
-            ?: throw IllegalStateException("Unable to decode photo")
-        val argb = if (decoded.config != Bitmap.Config.ARGB_8888) {
-            val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
-            decoded.recycle()
-            copy
-        } else decoded
-        val working = downscaleIfNeeded(argb, maxSide = 1280)
-        if (working !== argb) argb.recycle()
+        val working: Bitmap = if (sourceBitmapOverride != null && !sourceBitmapOverride.isRecycled) {
+            val down = downscaleIfNeeded(sourceBitmapOverride, maxSide = 1280)
+            if (down === sourceBitmapOverride || sourceBitmapOverride.config != Bitmap.Config.ARGB_8888) {
+                val copy = down.copy(Bitmap.Config.ARGB_8888, false)
+                if (down !== sourceBitmapOverride) down.recycle()
+                copy
+            } else {
+                down
+            }
+        } else {
+            val decoded = HeifConverter.decodeBoundedBitmap(context, imageUri, maxSide = 1280)
+                ?: throw IllegalStateException("Unable to decode photo")
+            val argb = if (decoded.config != Bitmap.Config.ARGB_8888) {
+                val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                decoded.recycle()
+                copy
+            } else decoded
+            val down = downscaleIfNeeded(argb, maxSide = 1280)
+            if (down !== argb) argb.recycle()
+            down
+        }
         coroutineContext.ensureActive()
 
         // 1. Try bundled offline TFLite Selfie Segmenter / DeepLab-v3 first (zero download wait!)
