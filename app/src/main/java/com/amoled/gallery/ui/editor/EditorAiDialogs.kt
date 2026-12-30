@@ -20,26 +20,37 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -262,21 +273,35 @@ fun SketchResultDialog(
             }
         },
         text = {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(250.dp)
-                    .clip(RoundedCornerShape(AmoledRadius.Md))
-                    .background(AmoledPalette.Scrim)
-                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.45f), RoundedCornerShape(AmoledRadius.Md)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    bitmap = result.bitmap.asImageBitmap(),
-                    contentDescription = "Rendered sketch result",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(6.dp),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(250.dp)
+                        .clip(RoundedCornerShape(AmoledRadius.Md))
+                        .background(AmoledPalette.Scrim)
+                        .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.45f), RoundedCornerShape(AmoledRadius.Md)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = result.bitmap.asImageBitmap(),
+                        contentDescription = "Rendered sketch result",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(6.dp),
+                    )
+                }
+                if (!result.cloudError.isNullOrBlank()) {
+                    Text(
+                        text = "Cloud error: ${result.cloudError}",
+                        style = MonoSmTextStyle.copy(fontSize = 11.sp),
+                        color = AmoledPalette.Error,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(AmoledRadius.Sm))
+                            .background(AmoledPalette.ErrorContainer.copy(alpha = 0.35f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
             }
         },
         confirmButton = {
@@ -297,12 +322,14 @@ fun SketchResultDialog(
 @Composable
 fun PromptGeneratorDialog(
     prompts: GeneratedPrompts,
+    isGenerating: Boolean = false,
     onDismiss: () -> Unit,
-    onRegenerate: () -> Unit,
+    onRegenerate: (customInstruction: String) -> Unit,
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var tabIndex by remember { mutableIntStateOf(1) }
+    var customInstruction by remember(prompts.variationSeed == 0) { mutableStateOf(prompts.customInstruction) }
     val activeText = when (tabIndex) {
         0 -> prompts.shortPrompt
         1 -> prompts.detailedPrompt
@@ -310,152 +337,271 @@ fun PromptGeneratorDialog(
         else -> prompts.jsonPrompt
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = AmoledPalette.SurfaceContainer,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(AmoledRadius.Lg),
+                color = AmoledPalette.SurfaceContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Lg)),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Image Prompt", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        text = prompts.engineLabel,
-                        style = MonoSmTextStyle.copy(fontSize = 10.sp),
-                        color = AmoledPalette.Primary,
-                    )
-                }
-                Row(
+                Column(
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(AmoledPalette.PrimaryContainer)
-                        .clickable(onClick = onRegenerate)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Outlined.Refresh, contentDescription = "Regenerate", tint = AmoledPalette.Primary, modifier = Modifier.size(14.dp))
-                    Text("Regen", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
-                }
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf("Short", "Detailed", "Stylized", "JSON").forEachIndexed { idx, label ->
-                        val selected = tabIndex == idx
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
+                    // Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                            Text("Image Prompt", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                text = prompts.engineLabel,
+                                style = MonoSmTextStyle.copy(fontSize = 10.sp),
+                                color = AmoledPalette.Primary,
+                            )
+                        }
+                        Row(
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
-                                .clickable { tabIndex = idx }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
+                                .background(AmoledPalette.PrimaryContainer)
+                                .clickable(enabled = !isGenerating) { onRegenerate(customInstruction.trim()) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (isGenerating) {
+                                CircularProgressIndicator(
+                                    color = AmoledPalette.Primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            } else {
+                                Icon(Icons.Outlined.Refresh, contentDescription = "Regenerate", tint = AmoledPalette.Primary, modifier = Modifier.size(14.dp))
+                            }
+                            Text("Regen", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+                        }
                     }
-                }
 
-                // Semantic detected labels (ML Kit Image Labeling + Face + Aspect)
-                if (prompts.tags.isNotEmpty() && tabIndex != 3) {
+                    // Format tabs: Short / Detailed / Stylized / JSON
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        prompts.tags.forEach { tag ->
+                        listOf("Short", "Detailed", "Stylized", "JSON").forEachIndexed { idx, label ->
+                            val selected = tabIndex == idx
                             Text(
-                                text = tag,
+                                text = label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = AmoledPalette.Primary,
+                                color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
                                 maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .background(AmoledPalette.PrimaryContainer.copy(alpha = 0.7f))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                                    .clickable { tabIndex = idx }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
                             )
                         }
                     }
-                }
 
-                // Real measured dominant color swatches (names in prose tabs, hex/% in JSON tab)
-                if (prompts.swatches.isNotEmpty()) {
+                    // Editable Custom Instruction Box (stays clearly visible above keyboard via imePadding)
+                    OutlinedTextField(
+                        value = customInstruction,
+                        onValueChange = { customInstruction = it },
+                        placeholder = {
+                            Text(
+                                text = "Add custom focus or instruction (e.g., cinematic lighting, outfit details, camera angle)...",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(color = AmoledPalette.OnSurface),
+                        maxLines = 3,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { if (!isGenerating) onRegenerate(customInstruction.trim()) },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        prompts.swatches.forEach { swatch ->
-                            val dotColor = AccentPresets.parseHexOrNull(swatch.hex) ?: AmoledPalette.Primary
-                            Row(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(AmoledPalette.SurfaceContainerHigh)
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor)
-                                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape),
-                                )
+                        Button(
+                            onClick = { onRegenerate(customInstruction.trim()) },
+                            enabled = !isGenerating,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmoledPalette.PrimaryContainer,
+                                contentColor = AmoledPalette.Primary,
+                            ),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = if (isGenerating) " Generating..." else " Generate",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+
+                    // Show exact cloud HTTP error if BYOK Gemini/OpenAI failed and fell back to ML Kit
+                    if (!prompts.cloudError.isNullOrBlank()) {
+                        Text(
+                            text = "Cloud fallback: ${prompts.cloudError}",
+                            style = MonoSmTextStyle.copy(fontSize = 10.sp),
+                            color = AmoledPalette.Error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AmoledRadius.Sm))
+                                .background(AmoledPalette.ErrorContainer.copy(alpha = 0.35f))
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        )
+                    }
+
+                    // Semantic detected labels (ML Kit Image Labeling + Face + Aspect)
+                    if (prompts.tags.isNotEmpty() && tabIndex != 3) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            prompts.tags.forEach { tag ->
                                 Text(
-                                    text = if (tabIndex == 3) "${swatch.hex} ${swatch.sharePercent}%" else swatch.name,
-                                    style = if (tabIndex == 3) MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize) else MaterialTheme.typography.labelSmall,
-                                    color = AmoledPalette.OnSurfaceVariant,
+                                    text = tag,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmoledPalette.Primary,
                                     maxLines = 1,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(AmoledPalette.PrimaryContainer.copy(alpha = 0.7f))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
                             }
                         }
                     }
-                }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(170.dp)
-                        .clip(RoundedCornerShape(AmoledRadius.Sm))
-                        .background(AmoledPalette.SurfaceContainerLow)
-                        .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm))
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = activeText,
-                            style = if (tabIndex == 3) MonoSmTextStyle else MaterialTheme.typography.bodySmall,
-                            color = AmoledPalette.OnSurface,
-                        )
+                    // Real measured dominant color swatches (names in prose tabs, hex/% in JSON tab)
+                    if (prompts.swatches.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            prompts.swatches.forEach { swatch ->
+                                val dotColor = AccentPresets.parseHexOrNull(swatch.hex) ?: AmoledPalette.Primary
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(AmoledPalette.SurfaceContainerHigh)
+                                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor)
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                                    )
+                                    Text(
+                                        text = if (tabIndex == 3) "${swatch.hex} ${swatch.sharePercent}%" else swatch.name,
+                                        style = if (tabIndex == 3) MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize) else MaterialTheme.typography.labelSmall,
+                                        color = AmoledPalette.OnSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Scrollable, selectable output box
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(175.dp)
+                            .clip(RoundedCornerShape(AmoledRadius.Sm))
+                            .background(AmoledPalette.SurfaceContainerLow)
+                            .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                    ) {
+                        if (isGenerating) {
+                            Row(
+                                modifier = Modifier.align(Alignment.Center),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = AmoledPalette.Primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text("Analyzing photo & instruction...", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                            }
+                        } else {
+                            SelectionContainer {
+                                Text(
+                                    text = activeText,
+                                    style = if (tabIndex == 3) MonoSmTextStyle else MaterialTheme.typography.bodySmall,
+                                    color = AmoledPalette.OnSurface,
+                                )
+                            }
+                        }
+                    }
+
+                    // Actions: Close · Copy
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text("Close", color = AmoledPalette.OnSurfaceVariant)
+                        }
+                        Button(
+                            onClick = {
+                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cb.setPrimaryClip(ClipData.newPlainText("Gallary Prompt", activeText))
+                                onCopied("Prompt copied to clipboard")
+                                onDismiss()
+                            },
+                            enabled = !isGenerating && activeText.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmoledPalette.Primary,
+                                contentColor = AmoledPalette.OnPrimary,
+                            ),
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Text(" Copy")
+                        }
                     }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cb.setPrimaryClip(ClipData.newPlainText("Gallary Prompt", activeText))
-                    onCopied("Prompt copied to clipboard")
-                    onDismiss()
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AmoledPalette.Primary,
-                    contentColor = AmoledPalette.OnPrimary,
-                ),
-            ) { Text("Copy") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close", color = AmoledPalette.OnSurfaceVariant) }
-        },
-    )
+        }
+    }
 }
 
 @Composable

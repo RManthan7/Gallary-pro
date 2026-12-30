@@ -203,11 +203,12 @@ fun EditorScreen(
     var sketchStyle by remember(item.uriString) { mutableStateOf(SketchStyle.NEON_AMOLED) }
     var sketchPrompt by remember(item.uriString) { mutableStateOf("") }
     var sketchResult by remember { mutableStateOf<SketchRenderResult?>(null) }
-    val isCloudSketchReady = sketchCloudEndpoint.isNotBlank() && sketchCloudApiKey.isNotBlank()
+    val isCloudSketchReady = com.amoled.gallery.phase2.ByokCloudClient.isConfigured(sketchCloudEndpoint, sketchCloudApiKey)
     var preferCloudSketch by remember(item.uriString, isCloudSketchReady) { mutableStateOf(isCloudSketchReady) }
 
     var isSaving by remember { mutableStateOf(false) }
     var isProcessingAi by remember { mutableStateOf(false) }
+    var isGeneratingPrompt by remember { mutableStateOf(false) }
     var processingLabel by remember { mutableStateOf("") }
     var showTextDialog by remember { mutableStateOf(false) }
     var showSketchPromptBar by remember(item.uriString) { mutableStateOf(false) }
@@ -349,11 +350,16 @@ fun EditorScreen(
         }
     }
 
-    fun triggerPromptGenerator(seed: Int = 0) {
-        if (isProcessingAi) return
+    fun triggerPromptGenerator(seed: Int = 0, customInstruction: String = "") {
+        if (isProcessingAi || isGeneratingPrompt) return
+        val dialogAlreadyOpen = generatedPrompts != null
         scope.launch {
-            isProcessingAi = true
-            processingLabel = "Analyzing photo with Vision AI..."
+            if (dialogAlreadyOpen) {
+                isGeneratingPrompt = true
+            } else {
+                isProcessingAi = true
+                processingLabel = if (isCloudSketchReady) "Analyzing with Cloud Vision..." else "Analyzing photo with Vision AI..."
+            }
             try {
                 promptVariationSeed = seed
                 generatedPrompts = ImagePromptGenerator.generate(
@@ -361,6 +367,7 @@ fun EditorScreen(
                     item = item,
                     cachedOcrText = ocrText,
                     variationSeed = seed,
+                    customInstruction = customInstruction,
                     cloudEndpoint = sketchCloudEndpoint,
                     cloudApiKey = sketchCloudApiKey,
                 )
@@ -368,6 +375,7 @@ fun EditorScreen(
                 onNotify("Prompt generator failed: ${e.message ?: "Error"}")
             } finally {
                 isProcessingAi = false
+                isGeneratingPrompt = false
             }
         }
     }
@@ -1319,8 +1327,11 @@ fun EditorScreen(
     generatedPrompts?.let { prompts ->
         PromptGeneratorDialog(
             prompts = prompts,
+            isGenerating = isGeneratingPrompt,
             onDismiss = { generatedPrompts = null },
-            onRegenerate = { triggerPromptGenerator(promptVariationSeed + 1) },
+            onRegenerate = { customInstruction ->
+                triggerPromptGenerator(promptVariationSeed + 1, customInstruction)
+            },
             onCopied = onNotify,
         )
     }

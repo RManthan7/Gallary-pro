@@ -848,11 +848,11 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showByokDialog = false },
             containerColor = AmoledPalette.SurfaceContainer,
-            title = { Text("Sketch-to-Image Cloud (BYOK)", color = AmoledPalette.OnSurface) },
+            title = { Text("Cloud AI (BYOK)", color = AmoledPalette.OnSurface) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Optional HTTPS endpoint. Leave empty to stay 100% offline on-device.",
+                        "Optional HTTPS endpoint (supports Google AI Studio Gemini generateContent & OpenAI-compatible Vision/image endpoints). Leave empty to stay 100% on-device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AmoledPalette.OnSurfaceVariant,
                     )
@@ -860,6 +860,7 @@ fun SettingsScreen(
                         value = endpoint,
                         onValueChange = { endpoint = it },
                         label = { Text("HTTPS Endpoint URL") },
+                        placeholder = { Text("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent") },
                         singleLine = true,
                     )
                     OutlinedTextField(

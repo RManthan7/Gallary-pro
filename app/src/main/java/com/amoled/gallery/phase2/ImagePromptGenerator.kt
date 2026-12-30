@@ -3,7 +3,6 @@ package com.amoled.gallery.phase2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.util.Base64
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.util.HeifConverter
 import com.google.mlkit.vision.common.InputImage
@@ -18,9 +17,6 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -40,15 +36,18 @@ data class GeneratedPrompts(
     val swatches: List<DominantSwatch>,
     val variationSeed: Int,
     val engineLabel: String = "ML Kit Vision AI",
+    val customInstruction: String = "",
+    val cloudError: String? = null,
 )
 
 /**
  * Semantic Image-to-Prompt analyzer powered by:
- * 1. Bundled offline ML Kit Image Labeling (real objects, food, scenes, nature, indoor/outdoor cues).
- * 2. ML Kit Face Detection (portrait count + smiling cue).
- * 3. ML Kit OCR text extraction (only quoted when substantial legible text is present).
- * 4. Natural dominant color names (zero raw sigma/edge-density math dumps in Short/Detailed/Stylized).
- * 5. Optional BYOK OpenAI-compatible Vision LLM fallback when configured in Settings.
+ * 1. Gemini / OpenAI-compatible BYOK Vision LLM (when configured in Settings via [ByokCloudClient]),
+ *    following the user's custom instruction closely and falling back cleanly on error/offline.
+ * 2. Bundled offline ML Kit Image Labeling (real objects, food, scenes, nature, indoor/outdoor cues).
+ * 3. ML Kit Face Detection (portrait count + smiling cue).
+ * 4. ML Kit OCR text extraction (only quoted when substantial legible text is present).
+ * 5. Natural dominant color names (zero raw sigma/edge-density math dumps in Short/Detailed/Stylized).
  *
  * Raw technical image metrics are kept strictly inside the JSON tab.
  */
@@ -83,6 +82,7 @@ object ImagePromptGenerator {
         item: MediaItem,
         cachedOcrText: String = "",
         variationSeed: Int = 0,
+        customInstruction: String = "",
         cloudEndpoint: String = "",
         cloudApiKey: String = "",
     ): GeneratedPrompts = withContext(Dispatchers.IO) {
@@ -103,10 +103,37 @@ object ImagePromptGenerator {
             else -> "square"
         }
 
-        // Optional BYOK Vision LLM enhancement (strictly skipped if unconfigured or fails)
-        val byokVisionPrompt = if (raw != null && !item.isVideo && isVisionEndpointConfigured(cloudEndpoint, cloudApiKey)) {
-            requestVisionLlmPrompt(raw, cloudEndpoint, cloudApiKey, labels, liveOcr)
-        } else null
+        val cleanInstruction = customInstruction.trim()
+
+        // Try Gemini / OpenAI-compatible BYOK Vision when configured (follows custom instruction directly)
+        var cloudStructured: Triple<String, String, String>? = null
+        var cloudEngineLabel: String? = null
+        var cloudFailureReason: String? = null
+        if (raw != null && !item.isVideo && ByokCloudClient.isConfigured(cloudEndpoint, cloudApiKey)) {
+            when (
+                val res = ByokCloudClient.requestVisionPrompt(
+                    bitmap = raw,
+                    endpoint = cloudEndpoint,
+                    apiKey = cloudApiKey,
+                    customInstruction = cleanInstruction,
+                    labels = labels,
+                    ocrText = liveOcr,
+                    variationSeed = variationSeed,
+                )
+            ) {
+                is CloudTextResult.Success -> {
+                    cloudEngineLabel = res.engineLabel
+                    cloudStructured = ByokCloudClient.parseStructuredPrompts(res.text) ?: Triple(
+                        res.text.take(180).trim(),
+                        res.text.trim(),
+                        "${res.text.trim()} --ar $aspect",
+                    )
+                }
+                is CloudTextResult.Failure -> {
+                    cloudFailureReason = res.reason
+                }
+            }
+        }
 
         if (sample != null && sample !== raw) sample.recycle()
         raw?.recycle()
@@ -141,51 +168,56 @@ object ImagePromptGenerator {
             "clean photorealistic texture, true-to-life skin and color tones",
         )[abs(variationSeed) % 4]
 
-        val shortPrompt = if (!byokVisionPrompt.isNullOrBlank()) {
-            byokVisionPrompt.take(240)
-        } else {
-            buildString {
-                append(subjectPhrase.replaceFirstChar { it.uppercaseChar() })
-                if (settingPhrase != null) append(" $settingPhrase")
-                append(", $lightingPhrase")
-                append(", tones of $colorPhrase")
-                if (ocrSnippet.isNotEmpty()) append(", showing text \"$ocrSnippet\"")
-            }
+        val localShort = buildString {
+            append(subjectPhrase.replaceFirstChar { it.uppercaseChar() })
+            if (settingPhrase != null) append(" $settingPhrase")
+            append(", $lightingPhrase")
+            append(", tones of $colorPhrase")
+            if (cleanInstruction.isNotEmpty()) append(", $cleanInstruction")
+            if (ocrSnippet.isNotEmpty()) append(", showing text \"$ocrSnippet\"")
         }
 
-        val detailedPrompt = if (!byokVisionPrompt.isNullOrBlank()) {
-            byokVisionPrompt
-        } else {
-            buildString {
-                append("A $orientation ($aspect) photograph capturing $subjectPhrase")
-                if (settingPhrase != null) append(" $settingPhrase")
-                append(". Illuminated by $lightingPhrase, the scene carries $moodPhrase anchored in $colorPhrase hues. ")
-                if (topLabelNames.isNotEmpty()) {
-                    val extras = topLabelNames.take(5).joinToString(", ")
-                    append("Key visual elements include $extras. ")
-                }
-                if (ocrSnippet.isNotEmpty()) {
-                    append("Readable text in frame reads: \"$ocrSnippet\". ")
-                }
-                append("Shot with $styleFinish.")
+        val localDetailed = buildString {
+            append("A $orientation ($aspect) photograph capturing $subjectPhrase")
+            if (settingPhrase != null) append(" $settingPhrase")
+            append(". Illuminated by $lightingPhrase, the scene carries $moodPhrase anchored in $colorPhrase hues. ")
+            if (topLabelNames.isNotEmpty()) {
+                val extras = topLabelNames.take(5).joinToString(", ")
+                append("Key visual elements include $extras. ")
             }
+            if (cleanInstruction.isNotEmpty()) {
+                append("Creative direction: $cleanInstruction. ")
+            }
+            if (ocrSnippet.isNotEmpty()) {
+                append("Readable text in frame reads: \"$ocrSnippet\". ")
+            }
+            append("Shot with $styleFinish.")
         }
 
-        val stylizedPrompt = buildString {
+        val localStylized = buildString {
             append(subjectPhrase)
             if (settingPhrase != null) append(", $settingPhrase")
             if (topLabelNames.isNotEmpty()) {
                 append(", ${topLabelNames.take(4).joinToString(", ")}")
             }
-            append(", $lightingPhrase, $colorPhrase color palette, $moodPhrase, $styleFinish")
+            append(", $lightingPhrase, $colorPhrase color palette, $moodPhrase")
+            if (cleanInstruction.isNotEmpty()) append(", $cleanInstruction")
+            append(", $styleFinish")
             if (ocrSnippet.isNotEmpty()) append(", crisp text \"$ocrSnippet\"")
             append(" --ar $aspect")
         }
 
+        val shortPrompt = cloudStructured?.first ?: localShort
+        val detailedPrompt = cloudStructured?.second ?: localDetailed
+        val stylizedPrompt = cloudStructured?.third ?: localStylized
+        val engineLabel = cloudEngineLabel ?: "ML Kit Vision AI"
+
         // Technical metrics live strictly in the JSON tab
         val jsonObj = JSONObject().apply {
-            put("engine", if (!byokVisionPrompt.isNullOrBlank()) "cloud_vision_byok" else "mlkit_image_labeling")
+            put("engine", cloudEngineLabel ?: "mlkit_image_labeling")
             put("variation", variationSeed)
+            if (cleanInstruction.isNotEmpty()) put("custom_instruction", cleanInstruction)
+            if (cloudFailureReason != null) put("cloud_fallback_reason", cloudFailureReason)
             put("subject", subjectPhrase)
             put("setting", settingPhrase ?: "unspecified")
             put("orientation", orientation)
@@ -248,7 +280,9 @@ object ImagePromptGenerator {
             tags = tags,
             swatches = stats.swatches,
             variationSeed = variationSeed,
-            engineLabel = if (!byokVisionPrompt.isNullOrBlank()) "Cloud Vision BYOK" else "ML Kit Vision AI",
+            engineLabel = engineLabel,
+            customInstruction = cleanInstruction,
+            cloudError = cloudFailureReason,
         )
     }
 
@@ -273,10 +307,7 @@ object ImagePromptGenerator {
             faceSummary.count == 2 -> "a two-person portrait" +
                 if (faceSummary.smilingCount > 0) " with warm smiles" else ""
             faceSummary.count == 1 -> {
-                val expression = when {
-                    faceSummary.smilingCount >= 1 -> "smiling "
-                    else -> ""
-                }
+                val expression = if (faceSummary.smilingCount >= 1) "smiling " else ""
                 val extra = nonGenericLabels.firstOrNull { it !in setOf("person", "human", "face", "man", "woman", "portrait") }
                 if (extra != null) "a ${expression}portrait of a person with $extra"
                 else if (peopleDescriptors.contains("selfie")) "a close-up ${expression}selfie portrait"
@@ -388,85 +419,6 @@ object ImagePromptGenerator {
             if (scaled !== bitmap) scaled.recycle()
         }
     }
-
-    private fun isVisionEndpointConfigured(endpoint: String, apiKey: String): Boolean {
-        val ep = endpoint.trim()
-        return apiKey.isNotBlank() && ep.startsWith("https://") &&
-            (ep.contains("chat/completions", ignoreCase = true) || ep.contains("openai", ignoreCase = true))
-    }
-
-    private fun requestVisionLlmPrompt(
-        bitmap: Bitmap,
-        endpoint: String,
-        apiKey: String,
-        labels: List<Pair<String, Float>>,
-        ocrText: String,
-    ): String? = runCatching {
-        val thumb = OnDeviceSegmenter.downscaleIfNeeded(bitmap, maxSide = 512)
-        val baos = ByteArrayOutputStream()
-        thumb.compress(Bitmap.CompressFormat.JPEG, 76, baos)
-        if (thumb !== bitmap) thumb.recycle()
-        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-
-        val hints = buildString {
-            if (labels.isNotEmpty()) append("Detected objects: ${labels.take(6).joinToString { it.first }}. ")
-            if (ocrText.isNotBlank()) append("Text in image: ${ocrText.take(120)}.")
-        }
-        val body = JSONObject().apply {
-            put("model", "gpt-4o-mini")
-            put("max_tokens", 180)
-            put(
-                "messages",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put(
-                            "content",
-                            JSONArray()
-                                .put(
-                                    JSONObject().apply {
-                                        put("type", "text")
-                                        put(
-                                            "text",
-                                            "Describe this photo as a rich, natural image-generation prompt (2-3 sentences: subject, setting, lighting, mood, color palette). Avoid technical math or camera jargon. $hints"
-                                        )
-                                    }
-                                )
-                                .put(
-                                    JSONObject().apply {
-                                        put("type", "image_url")
-                                        put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
-                                    }
-                                )
-                        )
-                    }
-                )
-            )
-        }
-
-        val conn = (URL(endpoint.trim()).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 7_000
-            readTimeout = 14_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode !in 200..299) {
-            conn.disconnect()
-            return@runCatching null
-        }
-        val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        JSONObject(responseStr)
-            .optJSONArray("choices")
-            ?.optJSONObject(0)
-            ?.optJSONObject("message")
-            ?.optString("content")
-            ?.trim()
-            ?.takeIf { it.length >= 20 }
-    }.getOrNull()
 
     data class PixelStats(
         val avgBrightnessPct: Int,

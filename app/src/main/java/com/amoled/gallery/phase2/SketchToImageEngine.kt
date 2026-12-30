@@ -2,7 +2,6 @@ package com.amoled.gallery.phase2
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,16 +9,10 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.net.Uri
-import android.util.Base64
 import com.amoled.gallery.ui.editor.EditorStroke
 import com.amoled.gallery.util.HeifConverter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -38,13 +31,15 @@ data class SketchRenderResult(
     val sourceLabel: String,
     val usedCloud: Boolean,
     val strokeCount: Int = 0,
+    val cloudError: String? = null,
 )
 
 /**
  * Samsung Galaxy AI style Sketch-to-Image engine:
  * 1. Applies current Editor rotation/flip FIRST so normalized [0..1] sketch strokes map 1:1.
  * 2. Renders visible style-aware sketch strokes (neon glow halo / ink / soft bloom) onto the base.
- * 3. When preferCloud is true and optional BYOK endpoint + API key are set, sends over HTTPS.
+ * 3. When preferCloud is true and optional BYOK endpoint + API key are set, sends over HTTPS
+ *    (auto-detecting Gemini `generateContent` and OpenAI-compatible endpoints via [ByokCloudClient]).
  * 4. Otherwise runs a vivid, unmistakable, multi-pass procedural stylizer completely on-device.
  */
 object SketchToImageEngine {
@@ -77,28 +72,27 @@ object SketchToImageEngine {
         drawSketchOntoBitmap(composited, sketchStrokes, style)
 
         // Optional BYOK cloud fallback (cleanly skipped when unconfigured or Local mode selected)
-        val cloudConfigured = cloudEndpoint.isNotBlank() && cloudApiKey.isNotBlank()
+        val cloudConfigured = ByokCloudClient.isConfigured(cloudEndpoint, cloudApiKey)
         val attemptedCloud = preferCloud && cloudConfigured
+        var cloudFailureReason: String? = null
         if (attemptedCloud) {
-            val cloudBitmap = runCatching {
-                callByokEndpoint(
-                    endpoint = cloudEndpoint,
-                    apiKey = cloudApiKey,
-                    composited = composited,
-                    prompt = buildString {
-                        if (promptText.isNotBlank()) append(promptText.trim()).append(", ")
-                        append(style.promptSuffix)
-                    },
-                )
-            }.getOrNull()
-            if (cloudBitmap != null) {
-                composited.recycle()
-                return@withContext SketchRenderResult(
-                    bitmap = cloudBitmap,
-                    sourceLabel = "Cloud BYOK · ${style.label}",
-                    usedCloud = true,
-                    strokeCount = sketchStrokes.size,
-                )
+            val cloudPrompt = buildString {
+                if (promptText.isNotBlank()) append(promptText.trim()).append(", ")
+                append(style.promptSuffix)
+            }
+            when (val res = ByokCloudClient.requestImageGeneration(composited, cloudEndpoint, cloudApiKey, cloudPrompt)) {
+                is CloudImageResult.Success -> {
+                    composited.recycle()
+                    return@withContext SketchRenderResult(
+                        bitmap = res.bitmap,
+                        sourceLabel = "${res.engineLabel} · ${style.label}",
+                        usedCloud = true,
+                        strokeCount = sketchStrokes.size,
+                    )
+                }
+                is CloudImageResult.Failure -> {
+                    cloudFailureReason = res.reason
+                }
             }
         }
 
@@ -111,11 +105,17 @@ object SketchToImageEngine {
         composited.recycle()
 
         val label = when {
-            attemptedCloud -> "Local fallback · ${style.label} (Cloud unreachable)"
+            attemptedCloud && cloudFailureReason != null -> "Local fallback · ${style.label}"
             sketchStrokes.isEmpty() -> "On-Device · ${style.label} (Full photo)"
             else -> "On-Device · ${style.label} (${sketchStrokes.size} stroke${if (sketchStrokes.size == 1) "" else "s"})"
         }
-        SketchRenderResult(stylized, label, usedCloud = false, strokeCount = sketchStrokes.size)
+        SketchRenderResult(
+            bitmap = stylized,
+            sourceLabel = label,
+            usedCloud = false,
+            strokeCount = sketchStrokes.size,
+            cloudError = cloudFailureReason,
+        )
     }
 
     private fun applyTransform(
@@ -388,47 +388,5 @@ object SketchToImageEngine {
             }
         }
         return out
-    }
-
-    private fun callByokEndpoint(
-        endpoint: String,
-        apiKey: String,
-        composited: Bitmap,
-        prompt: String,
-    ): Bitmap? {
-        val baos = ByteArrayOutputStream()
-        composited.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-
-        val payload = JSONObject().apply {
-            put("prompt", prompt)
-            put("image_base64", b64)
-            put("response_format", "b64_json")
-        }.toString()
-
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 45_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Authorization", "Bearer $apiKey")
-        }
-        try {
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(body)
-            val resultB64 = when {
-                json.has("image_base64") -> json.getString("image_base64")
-                json.has("data") -> json.getJSONArray("data").getJSONObject(0).optString("b64_json")
-                else -> ""
-            }
-            if (resultB64.isBlank()) return null
-            val bytes = Base64.decode(resultB64, Base64.DEFAULT)
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } finally {
-            conn.disconnect()
-        }
     }
 }
