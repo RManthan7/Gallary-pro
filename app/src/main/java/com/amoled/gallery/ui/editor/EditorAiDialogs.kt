@@ -63,6 +63,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.amoled.gallery.phase2.CutoutBackdrop
 import com.amoled.gallery.phase2.DocumentScanResult
@@ -318,7 +319,14 @@ fun PromptGeneratorDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Image Prompt", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Image Prompt", color = AmoledPalette.OnSurface, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = prompts.engineLabel,
+                        style = MonoSmTextStyle.copy(fontSize = 10.sp),
+                        color = AmoledPalette.Primary,
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .clip(CircleShape)
@@ -354,7 +362,28 @@ fun PromptGeneratorDialog(
                     }
                 }
 
-                // Real measured dominant color swatches
+                // Semantic detected labels (ML Kit Image Labeling + Face + Aspect)
+                if (prompts.tags.isNotEmpty() && tabIndex != 3) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        prompts.tags.forEach { tag ->
+                            Text(
+                                text = tag,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmoledPalette.Primary,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(AmoledPalette.PrimaryContainer.copy(alpha = 0.7f))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Real measured dominant color swatches (names in prose tabs, hex/% in JSON tab)
                 if (prompts.swatches.isNotEmpty()) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -379,9 +408,10 @@ fun PromptGeneratorDialog(
                                         .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape),
                                 )
                                 Text(
-                                    text = "${swatch.hex} ${swatch.sharePercent}%",
-                                    style = MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                                    text = if (tabIndex == 3) "${swatch.hex} ${swatch.sharePercent}%" else swatch.name,
+                                    style = if (tabIndex == 3) MonoSmTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize) else MaterialTheme.typography.labelSmall,
                                     color = AmoledPalette.OnSurfaceVariant,
+                                    maxLines = 1,
                                 )
                             }
                         }

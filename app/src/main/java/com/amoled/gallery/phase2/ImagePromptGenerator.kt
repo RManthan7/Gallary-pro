@@ -3,11 +3,14 @@ package com.amoled.gallery.phase2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Base64
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.util.HeifConverter
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +18,9 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -33,15 +39,28 @@ data class GeneratedPrompts(
     val tags: List<String>,
     val swatches: List<DominantSwatch>,
     val variationSeed: Int,
+    val engineLabel: String = "ML Kit Vision AI",
 )
 
 /**
- * Pixel-grounded Image-to-Prompt analyzer.
- * Computes actual dominant color histogram swatches, simplified aspect ratio, luminance/contrast
- * statistics, saturation, Sobel edge density, optional ML Kit face count, and live ML Kit OCR text.
- * Never injects hardcoded "UI screen capture" or "cyberpunk" templates unless mathematically detected.
+ * Semantic Image-to-Prompt analyzer powered by:
+ * 1. Bundled offline ML Kit Image Labeling (real objects, food, scenes, nature, indoor/outdoor cues).
+ * 2. ML Kit Face Detection (portrait count + smiling cue).
+ * 3. ML Kit OCR text extraction (only quoted when substantial legible text is present).
+ * 4. Natural dominant color names (zero raw sigma/edge-density math dumps in Short/Detailed/Stylized).
+ * 5. Optional BYOK OpenAI-compatible Vision LLM fallback when configured in Settings.
+ *
+ * Raw technical image metrics are kept strictly inside the JSON tab.
  */
 object ImagePromptGenerator {
+
+    private val imageLabeler by lazy {
+        ImageLabeling.getClient(
+            ImageLabelerOptions.Builder()
+                .setConfidenceThreshold(0.55f)
+                .build()
+        )
+    }
 
     private val ocrRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -51,28 +70,31 @@ object ImagePromptGenerator {
         FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                .setMinFaceSize(0.10f)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+                .setMinFaceSize(0.09f)
                 .build()
         )
     }
+
+    private data class FaceSummary(val count: Int, val smilingCount: Int)
 
     suspend fun generate(
         context: Context,
         item: MediaItem,
         cachedOcrText: String = "",
         variationSeed: Int = 0,
+        cloudEndpoint: String = "",
+        cloudApiKey: String = "",
     ): GeneratedPrompts = withContext(Dispatchers.IO) {
         val raw = HeifConverter.decodeBoundedBitmap(context, item.uri, maxSide = 1024)
-        val sample = raw?.let { OnDeviceSegmenter.downscaleIfNeeded(it, maxSide = 220) }
+        val sample = raw?.let { OnDeviceSegmenter.downscaleIfNeeded(it, maxSide = 256) }
 
         val stats = sample?.let { analyzePixels(it) } ?: defaultStats()
         val liveOcr = cachedOcrText.trim().ifBlank {
             if (raw != null && !item.isVideo) runLiveOcr(raw) else ""
         }
-        val faceCount = if (sample != null && !item.isVideo) detectFaceCount(sample) else 0
-
-        if (sample != null && sample !== raw) sample.recycle()
-        raw?.recycle()
+        val faceSummary = if (raw != null && !item.isVideo) detectFaces(raw) else FaceSummary(0, 0)
+        val labels = if (raw != null && !item.isVideo) detectSemanticLabels(raw) else emptyList()
 
         val aspect = simplifiedAspect(item.width, item.height)
         val orientation = when {
@@ -81,107 +103,106 @@ object ImagePromptGenerator {
             else -> "square"
         }
 
+        // Optional BYOK Vision LLM enhancement (strictly skipped if unconfigured or fails)
+        val byokVisionPrompt = if (raw != null && !item.isVideo && isVisionEndpointConfigured(cloudEndpoint, cloudApiKey)) {
+            requestVisionLlmPrompt(raw, cloudEndpoint, cloudApiKey, labels, liveOcr)
+        } else null
+
+        if (sample != null && sample !== raw) sample.recycle()
+        raw?.recycle()
+
         val ocrSnippet = liveOcr.replace(Regex("\\s+"), " ").trim().take(120)
-        val hasSubstantialText = ocrSnippet.length >= 16
+        val hasSubstantialText = ocrSnippet.length >= 14
 
-        // Scene/subject description strictly derived from measured signals
-        val subjectPhrase = when {
-            faceCount >= 3 -> "group scene with $faceCount detected faces"
-            faceCount == 2 -> "two-person portrait composition"
-            faceCount == 1 -> if (stats.contrastStdDev > 52f) "portrait subject with defined contrast" else "single-subject portrait frame"
-            hasSubstantialText && stats.edgeDensityPct > 22f && stats.avgSatPct < 24 -> "text-heavy printed page or document layout"
-            hasSubstantialText && stats.flatRegionPct > 55 -> "minimal graphic/screen composition containing text"
-            hasSubstantialText -> "photograph containing legible text"
-            stats.flatRegionPct > 65 && stats.edgeDensityPct < 10f -> "minimalist low-detail composition with open negative space"
-            stats.edgeDensityPct > 28f && stats.avgSatPct >= 30 -> "highly detailed vibrant scene"
-            stats.edgeDensityPct > 26f -> "textured intricate scene with fine structural detail"
-            item.isVideo -> "captured motion video frame"
-            else -> "balanced photographic composition"
+        val topLabelNames = labels.map { it.first.lowercase() }.distinct()
+        val naturalColors = stats.swatches.take(3).map { it.name }.distinct()
+        val colorPhrase = when (naturalColors.size) {
+            0 -> "neutral tones"
+            1 -> naturalColors[0]
+            2 -> "${naturalColors[0]} and ${naturalColors[1]}"
+            else -> "${naturalColors[0]}, ${naturalColors[1]}, and ${naturalColors[2]}"
         }
 
-        val lightingPhrase = when {
-            stats.avgBrightnessPct < 24 && stats.highlightClipPct > 3 -> "high-contrast low-key lighting with specular highlights"
-            stats.avgBrightnessPct < 28 -> "low-key dim ambient lighting with deep shadows"
-            stats.avgBrightnessPct > 76 && stats.contrastStdDev < 42f -> "bright high-key diffused light"
-            stats.avgBrightnessPct > 68 -> "well-lit daylight exposure"
-            stats.warmCoolIndex > 18 -> "warm-toned lighting"
-            stats.warmCoolIndex < -18 -> "cool-toned ambient lighting"
-            stats.contrastStdDev > 62f -> "strong directional contrast lighting"
-            else -> "even natural mid-tone exposure"
-        }
-
-        val toneWords = listOf(
-            "crisp focus", "clean micro-contrast", "authentic dynamic range", "natural grain"
+        val subjectPhrase = buildSubjectPhrase(
+            faceSummary = faceSummary,
+            labels = topLabelNames,
+            hasSubstantialText = hasSubstantialText,
+            isVideo = item.isVideo,
+            stats = stats,
         )
-        val moodOptions = when {
-            stats.avgBrightnessPct < 30 -> listOf("understated low-light tone", "shadow-rich quiet tone", "deep-contrast tone")
-            stats.avgSatPct < 15 -> listOf("muted monochrome-leaning tone", "restrained neutral tone", "calm desaturated tone")
-            stats.avgSatPct > 45 -> listOf("vivid color-forward energy", "saturated expressive tone", "rich chromatic tone")
-            else -> listOf("balanced true-to-life tone", "composed neutral tone", "clean documentary tone")
-        }
-        val mood = moodOptions[abs(variationSeed) % moodOptions.size]
-        val polish = toneWords[abs(variationSeed + 1) % toneWords.size]
 
-        val paletteSummary = if (stats.swatches.isNotEmpty()) {
-            stats.swatches.take(3).joinToString(", ") { "${it.name} (${it.hex}, ${it.sharePercent}%)" }
+        val settingPhrase = inferSettingPhrase(topLabelNames, stats)
+        val lightingPhrase = inferLightingPhrase(topLabelNames, stats)
+        val moodPhrase = inferMoodPhrase(topLabelNames, faceSummary, stats, variationSeed)
+        val styleFinish = listOf(
+            "natural depth of field, authentic camera grain",
+            "crisp editorial clarity, balanced dynamic range",
+            "cinematic candid framing, soft highlight roll-off",
+            "clean photorealistic texture, true-to-life skin and color tones",
+        )[abs(variationSeed) % 4]
+
+        val shortPrompt = if (!byokVisionPrompt.isNullOrBlank()) {
+            byokVisionPrompt.take(240)
         } else {
-            "neutral dark tones"
+            buildString {
+                append(subjectPhrase.replaceFirstChar { it.uppercaseChar() })
+                if (settingPhrase != null) append(" $settingPhrase")
+                append(", $lightingPhrase")
+                append(", tones of $colorPhrase")
+                if (ocrSnippet.isNotEmpty()) append(", showing text \"$ocrSnippet\"")
+            }
         }
 
-        val shortPrompt = buildString {
-            append(subjectPhrase)
-            append(", ")
-            append(lightingPhrase)
-            if (stats.swatches.isNotEmpty()) {
-                append(", palette of ")
-                append(stats.swatches.take(3).joinToString(" / ") { it.name })
+        val detailedPrompt = if (!byokVisionPrompt.isNullOrBlank()) {
+            byokVisionPrompt
+        } else {
+            buildString {
+                append("A $orientation ($aspect) photograph capturing $subjectPhrase")
+                if (settingPhrase != null) append(" $settingPhrase")
+                append(". Illuminated by $lightingPhrase, the scene carries $moodPhrase anchored in $colorPhrase hues. ")
+                if (topLabelNames.isNotEmpty()) {
+                    val extras = topLabelNames.take(5).joinToString(", ")
+                    append("Key visual elements include $extras. ")
+                }
+                if (ocrSnippet.isNotEmpty()) {
+                    append("Readable text in frame reads: \"$ocrSnippet\". ")
+                }
+                append("Shot with $styleFinish.")
             }
-            append(", $orientation $aspect framing")
-            if (ocrSnippet.isNotEmpty()) append(", text: \"$ocrSnippet\"")
-        }
-
-        val detailedPrompt = buildString {
-            append("A $orientation ($aspect) $subjectPhrase with $lightingPhrase and $mood. ")
-            append("Measured exposure sits at ${stats.avgBrightnessPct}% brightness, ")
-            append("contrast σ=${stats.contrastStdDev.roundToInt()}, saturation ${stats.avgSatPct}%, ")
-            append("edge density ${stats.edgeDensityPct.roundToInt()}%. ")
-            append("Dominant color distribution: $paletteSummary. ")
-            if (ocrSnippet.isNotEmpty()) {
-                append("On-image OCR text detected: \"$ocrSnippet\". ")
-            }
-            append("Rendered with $polish.")
         }
 
         val stylizedPrompt = buildString {
             append(subjectPhrase)
-            append(", ")
-            append(stats.swatches.take(3).joinToString(", ") { "${it.name} ${it.hex}" })
-            append(", ")
-            append(lightingPhrase)
-            append(", ")
-            append(mood)
-            append(", $polish")
-            if (ocrSnippet.isNotEmpty()) append(", legible text \"$ocrSnippet\"")
+            if (settingPhrase != null) append(", $settingPhrase")
+            if (topLabelNames.isNotEmpty()) {
+                append(", ${topLabelNames.take(4).joinToString(", ")}")
+            }
+            append(", $lightingPhrase, $colorPhrase color palette, $moodPhrase, $styleFinish")
+            if (ocrSnippet.isNotEmpty()) append(", crisp text \"$ocrSnippet\"")
             append(" --ar $aspect")
         }
 
+        // Technical metrics live strictly in the JSON tab
         val jsonObj = JSONObject().apply {
+            put("engine", if (!byokVisionPrompt.isNullOrBlank()) "cloud_vision_byok" else "mlkit_image_labeling")
             put("variation", variationSeed)
             put("subject", subjectPhrase)
+            put("setting", settingPhrase ?: "unspecified")
             put("orientation", orientation)
             put("aspect_ratio", aspect)
             put("lighting", lightingPhrase)
-            put("tone", mood)
-            put("faces_detected", faceCount)
+            put("mood", moodPhrase)
+            put("faces_detected", faceSummary.count)
+            put("smiling_faces", faceSummary.smilingCount)
             put(
-                "metrics",
-                JSONObject().apply {
-                    put("brightness_pct", stats.avgBrightnessPct)
-                    put("contrast_stddev", stats.contrastStdDev.roundToInt())
-                    put("saturation_pct", stats.avgSatPct)
-                    put("edge_density_pct", stats.edgeDensityPct.roundToInt())
-                    put("flat_region_pct", stats.flatRegionPct)
-                    put("warm_cool_index", stats.warmCoolIndex)
+                "labels",
+                JSONArray().apply {
+                    labels.forEach { (label, conf) ->
+                        put(JSONObject().apply {
+                            put("label", label)
+                            put("confidence", (conf * 100f).roundToInt() / 100.0)
+                        })
+                    }
                 },
             )
             put(
@@ -197,16 +218,27 @@ object ImagePromptGenerator {
                 },
             )
             put("ocr_text", ocrSnippet)
+            put(
+                "metrics",
+                JSONObject().apply {
+                    put("brightness_pct", stats.avgBrightnessPct)
+                    put("contrast_stddev", stats.contrastStdDev.roundToInt())
+                    put("saturation_pct", stats.avgSatPct)
+                    put("edge_density_pct", stats.edgeDensityPct.roundToInt())
+                    put("flat_region_pct", stats.flatRegionPct)
+                    put("warm_cool_index", stats.warmCoolIndex)
+                },
+            )
         }
 
         val tags = buildList {
+            labels.take(4).forEach { add(it.first) }
+            if (faceSummary.count > 0 && none { it.equals("Portrait", true) || it.equals("Person", true) }) {
+                add(if (faceSummary.count == 1) "Portrait" else "${faceSummary.count} People")
+            }
+            if (ocrSnippet.isNotEmpty()) add("Text")
             add(aspect)
-            add("${stats.avgBrightnessPct}% lum")
-            add("${stats.avgSatPct}% sat")
-            stats.swatches.firstOrNull()?.let { add(it.hex) }
-            if (faceCount > 0) add("$faceCount face(s)")
-            if (ocrSnippet.isNotEmpty()) add("OCR")
-        }
+        }.distinct()
 
         GeneratedPrompts(
             shortPrompt = shortPrompt,
@@ -216,7 +248,121 @@ object ImagePromptGenerator {
             tags = tags,
             swatches = stats.swatches,
             variationSeed = variationSeed,
+            engineLabel = if (!byokVisionPrompt.isNullOrBlank()) "Cloud Vision BYOK" else "ML Kit Vision AI",
         )
+    }
+
+    private fun buildSubjectPhrase(
+        faceSummary: FaceSummary,
+        labels: List<String>,
+        hasSubstantialText: Boolean,
+        isVideo: Boolean,
+        stats: PixelStats,
+    ): String {
+        val peopleDescriptors = labels.filter { it in setOf("selfie", "smile", "crowd", "fashion", "glasses", "hair", "beard") }
+        val nonGenericLabels = labels.filterNot {
+            it in setOf(
+                "sky", "light", "shadow", "darkness", "color", "room", "floor", "wall",
+                "fun", "event", "happiness", "smile", "selfie", "snapshot", "photography",
+                "night", "day", "morning", "evening",
+            )
+        }
+        return when {
+            faceSummary.count >= 3 -> "a candid group shot of ${faceSummary.count} people" +
+                if (faceSummary.smilingCount >= 2) " smiling together" else ""
+            faceSummary.count == 2 -> "a two-person portrait" +
+                if (faceSummary.smilingCount > 0) " with warm smiles" else ""
+            faceSummary.count == 1 -> {
+                val expression = when {
+                    faceSummary.smilingCount >= 1 -> "smiling "
+                    else -> ""
+                }
+                val extra = nonGenericLabels.firstOrNull { it !in setOf("person", "human", "face", "man", "woman", "portrait") }
+                if (extra != null) "a ${expression}portrait of a person with $extra"
+                else if (peopleDescriptors.contains("selfie")) "a close-up ${expression}selfie portrait"
+                else "a natural ${expression}portrait of a person"
+            }
+            labels.any { it in setOf("food", "meal", "dish", "cuisine", "dessert", "drink", "coffee", "cake", "pizza", "fruit") } -> {
+                val foodItems = nonGenericLabels.take(3).joinToString(", ")
+                "an appetizing close-up of ${foodItems.ifBlank { "freshly served food" }}"
+            }
+            labels.any { it in setOf("dog", "cat", "puppy", "kitten", "bird", "pet", "animal") } -> {
+                val pet = nonGenericLabels.firstOrNull() ?: "pet"
+                "an expressive photo of a $pet"
+            }
+            hasSubstantialText && stats.edgeDensityPct > 20f -> {
+                "a clear capture of a printed document, note, or sign"
+            }
+            nonGenericLabels.isNotEmpty() -> {
+                val main = nonGenericLabels.take(2).joinToString(" and ")
+                if (isVideo) "a video frame featuring $main" else "a crisp photograph featuring $main"
+            }
+            hasSubstantialText -> "a photo featuring readable text"
+            isVideo -> "a candid motion video frame"
+            else -> "a clean, balanced everyday photograph"
+        }
+    }
+
+    private fun inferSettingPhrase(labels: List<String>, stats: PixelStats): String? {
+        return when {
+            labels.any { it in setOf("beach", "ocean", "sea", "coast", "sand") } -> "by the shoreline"
+            labels.any { it in setOf("mountain", "hill", "valley", "forest", "tree", "park", "garden", "nature", "plant") } -> "in an outdoor natural setting"
+            labels.any { it in setOf("street", "road", "city", "urban", "building", "architecture", "bridge", "car", "vehicle") } -> "in an outdoor urban environment"
+            labels.any { it in setOf("indoor", "room", "furniture", "table", "kitchen", "office", "bed", "living room", "restaurant", "cafe") } -> "in a cozy indoor setting"
+            labels.any { it in setOf("sky", "cloud", "sunset", "sunrise") } -> "under an open sky"
+            stats.avgBrightnessPct < 24 -> "in a dimly lit environment"
+            else -> null
+        }
+    }
+
+    private fun inferLightingPhrase(labels: List<String>, stats: PixelStats): String {
+        return when {
+            labels.any { it in setOf("sunset", "sunrise") } -> "golden-hour warm sunset light"
+            labels.any { it in setOf("night", "neon", "cityscape") } || stats.avgBrightnessPct < 24 ->
+                "moody low-key night lighting with soft highlights"
+            stats.avgBrightnessPct < 34 -> "dim ambient indoor lighting with rich shadows"
+            stats.avgBrightnessPct > 76 && stats.contrastStdDev < 42f -> "bright, softly diffused daylight"
+            stats.avgBrightnessPct > 66 -> "clean natural daylight"
+            stats.warmCoolIndex > 18 -> "warm golden ambient light"
+            stats.warmCoolIndex < -18 -> "cool atmospheric twilight lighting"
+            stats.contrastStdDev > 62f -> "dramatic directional lighting with crisp shadows"
+            else -> "soft, even natural lighting"
+        }
+    }
+
+    private fun inferMoodPhrase(
+        labels: List<String>,
+        faceSummary: FaceSummary,
+        stats: PixelStats,
+        variationSeed: Int,
+    ): String {
+        val options = when {
+            faceSummary.smilingCount > 0 || labels.contains("smile") || labels.contains("happiness") ->
+                listOf("a cheerful, welcoming warmth", "an uplifting candid energy", "a relaxed joyful atmosphere")
+            stats.avgBrightnessPct < 30 ->
+                listOf("a quiet, moody cinematic feel", "an intimate low-light atmosphere", "a calm evening stillness")
+            stats.avgSatPct > 45 ->
+                listOf("a lively, vibrant energy", "a bold expressive atmosphere", "a rich colorful presence")
+            stats.avgSatPct < 15 ->
+                listOf("a timeless, understated feel", "a calm minimalist tone", "a quiet neutral elegance")
+            else ->
+                listOf("a natural true-to-life mood", "a calm, composed atmosphere", "an authentic everyday warmth")
+        }
+        return options[abs(variationSeed) % options.size]
+    }
+
+    private suspend fun detectSemanticLabels(bitmap: Bitmap): List<Pair<String, Float>> {
+        val scaled = OnDeviceSegmenter.downscaleIfNeeded(bitmap, maxSide = 640)
+        return try {
+            imageLabeler.process(InputImage.fromBitmap(scaled, 0)).await()
+                .sortedByDescending { it.confidence }
+                .take(8)
+                .map { it.text to it.confidence }
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
     }
 
     private suspend fun runLiveOcr(bitmap: Bitmap): String {
@@ -230,13 +376,97 @@ object ImagePromptGenerator {
         }
     }
 
-    private suspend fun detectFaceCount(bitmap: Bitmap): Int {
+    private suspend fun detectFaces(bitmap: Bitmap): FaceSummary {
+        val scaled = OnDeviceSegmenter.downscaleIfNeeded(bitmap, maxSide = 640)
         return try {
-            faceDetector.process(InputImage.fromBitmap(bitmap, 0)).await().size
+            val faces = faceDetector.process(InputImage.fromBitmap(scaled, 0)).await()
+            val smiling = faces.count { (it.smilingProbability ?: 0f) >= 0.55f }
+            FaceSummary(faces.size, smiling)
         } catch (_: Exception) {
-            0
+            FaceSummary(0, 0)
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
         }
     }
+
+    private fun isVisionEndpointConfigured(endpoint: String, apiKey: String): Boolean {
+        val ep = endpoint.trim()
+        return apiKey.isNotBlank() && ep.startsWith("https://") &&
+            (ep.contains("chat/completions", ignoreCase = true) || ep.contains("openai", ignoreCase = true))
+    }
+
+    private fun requestVisionLlmPrompt(
+        bitmap: Bitmap,
+        endpoint: String,
+        apiKey: String,
+        labels: List<Pair<String, Float>>,
+        ocrText: String,
+    ): String? = runCatching {
+        val thumb = OnDeviceSegmenter.downscaleIfNeeded(bitmap, maxSide = 512)
+        val baos = ByteArrayOutputStream()
+        thumb.compress(Bitmap.CompressFormat.JPEG, 76, baos)
+        if (thumb !== bitmap) thumb.recycle()
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+
+        val hints = buildString {
+            if (labels.isNotEmpty()) append("Detected objects: ${labels.take(6).joinToString { it.first }}. ")
+            if (ocrText.isNotBlank()) append("Text in image: ${ocrText.take(120)}.")
+        }
+        val body = JSONObject().apply {
+            put("model", "gpt-4o-mini")
+            put("max_tokens", 180)
+            put(
+                "messages",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "content",
+                            JSONArray()
+                                .put(
+                                    JSONObject().apply {
+                                        put("type", "text")
+                                        put(
+                                            "text",
+                                            "Describe this photo as a rich, natural image-generation prompt (2-3 sentences: subject, setting, lighting, mood, color palette). Avoid technical math or camera jargon. $hints"
+                                        )
+                                    }
+                                )
+                                .put(
+                                    JSONObject().apply {
+                                        put("type", "image_url")
+                                        put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                                    }
+                                )
+                        )
+                    }
+                )
+            )
+        }
+
+        val conn = (URL(endpoint.trim()).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 7_000
+            readTimeout = 14_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        if (conn.responseCode !in 200..299) {
+            conn.disconnect()
+            return@runCatching null
+        }
+        val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
+        conn.disconnect()
+        JSONObject(responseStr)
+            .optJSONArray("choices")
+            ?.optJSONObject(0)
+            ?.optJSONObject("message")
+            ?.optString("content")
+            ?.trim()
+            ?.takeIf { it.length >= 20 }
+    }.getOrNull()
 
     data class PixelStats(
         val avgBrightnessPct: Int,
@@ -266,9 +496,7 @@ object ImagePromptGenerator {
         var sumB = 0.0
         var highlightClips = 0
 
-        // 4-bit quantized RGB histogram (16x16x16=4096 max keys, fast and accurate for dominant swatches)
-        val bins = HashMap<Int, IntArray>() // key -> [count, rSum, gSum, bSum]
-
+        val bins = HashMap<Int, IntArray>()
         for (i in 0 until n) {
             val c = px[i]
             val r = Color.red(c)
@@ -310,7 +538,6 @@ object ImagePromptGenerator {
             }
         }
         val safeInner = innerCount.coerceAtLeast(1)
-
         val meanL = sumL / n
         val stdDev = sqrt((sumSqL / n - meanL * meanL).coerceAtLeast(0.0)).toFloat()
         val avgSatPct = ((sumSat / n) * 100.0).roundToInt().coerceIn(0, 100)

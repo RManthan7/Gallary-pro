@@ -37,6 +37,12 @@ enum class CropPreset(val label: String, val ratio: Float?) {
     FOUR_THREE("4:3", 4f / 3f),
 }
 
+enum class CropHandle {
+    TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT,
+    LEFT, RIGHT, TOP, BOTTOM,
+    MOVE,
+}
+
 object CropBoundsMath {
     /**
      * Computes centered normalized [left, top, right, bottom] bounds matching [targetRatio]
@@ -56,6 +62,130 @@ object CropBoundsMath {
             val left = (1f - cropW) / 2f
             listOf(left, 0f, left + cropW, 1f)
         }
+    }
+
+    /**
+     * Applies normalized drag delta ([dx], [dy]) to the active [handle] on [left, top, right, bottom],
+     * clamping strictly inside 0..1 with a minimum crop span of [minSpan] and respecting [lockedRatio]
+     * (in displayed canvas aspect units via [imageAspect]) when non-null.
+     */
+    fun dragCrop(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        dx: Float,
+        dy: Float,
+        handle: CropHandle,
+        lockedRatio: Float? = null,
+        imageAspect: Float = 1f,
+        minSpan: Float = 0.14f,
+    ): List<Float> {
+        var l = left.coerceIn(0f, 1f)
+        var t = top.coerceIn(0f, 1f)
+        var r = right.coerceIn(0f, 1f)
+        var b = bottom.coerceIn(0f, 1f)
+
+        if (handle == CropHandle.MOVE) {
+            val w = (r - l).coerceAtLeast(minSpan)
+            val h = (b - t).coerceAtLeast(minSpan)
+            l = (l + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+            t = (t + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+            return listOf(l, t, (l + w).coerceAtMost(1f), (t + h).coerceAtMost(1f))
+        }
+
+        val normAspect = if (lockedRatio != null && lockedRatio > 0f && imageAspect > 0f) {
+            lockedRatio / imageAspect
+        } else null
+
+        when (handle) {
+            CropHandle.LEFT -> l = (l + dx).coerceIn(0f, r - minSpan)
+            CropHandle.RIGHT -> r = (r + dx).coerceIn(l + minSpan, 1f)
+            CropHandle.TOP -> t = (t + dy).coerceIn(0f, b - minSpan)
+            CropHandle.BOTTOM -> b = (b + dy).coerceIn(t + minSpan, 1f)
+            CropHandle.TOP_LEFT -> {
+                l = (l + dx).coerceIn(0f, r - minSpan)
+                t = (t + dy).coerceIn(0f, b - minSpan)
+            }
+            CropHandle.TOP_RIGHT -> {
+                r = (r + dx).coerceIn(l + minSpan, 1f)
+                t = (t + dy).coerceIn(0f, b - minSpan)
+            }
+            CropHandle.BOTTOM_LEFT -> {
+                l = (l + dx).coerceIn(0f, r - minSpan)
+                b = (b + dy).coerceIn(t + minSpan, 1f)
+            }
+            CropHandle.BOTTOM_RIGHT -> {
+                r = (r + dx).coerceIn(l + minSpan, 1f)
+                b = (b + dy).coerceIn(t + minSpan, 1f)
+            }
+            CropHandle.MOVE -> Unit
+        }
+
+        if (normAspect != null) {
+            // Re-lock width/height ratio strictly inside [0..1]
+            val targetW = (r - l).coerceAtLeast(minSpan)
+            val maxH = when (handle) {
+                CropHandle.TOP_LEFT, CropHandle.TOP_RIGHT, CropHandle.TOP -> b
+                CropHandle.BOTTOM_LEFT, CropHandle.BOTTOM_RIGHT, CropHandle.BOTTOM -> 1f - t
+                else -> 1f
+            }.coerceAtLeast(minSpan)
+            val maxW = when (handle) {
+                CropHandle.TOP_LEFT, CropHandle.BOTTOM_LEFT, CropHandle.LEFT -> r
+                CropHandle.TOP_RIGHT, CropHandle.BOTTOM_RIGHT, CropHandle.RIGHT -> 1f - l
+                else -> 1f
+            }.coerceAtLeast(minSpan)
+
+            val desiredH = targetW / normAspect
+            val finalW: Float
+            val finalH: Float
+            if (desiredH <= maxH && targetW <= maxW) {
+                finalW = targetW
+                finalH = desiredH.coerceAtLeast(minSpan)
+            } else {
+                val scale = minOf(maxW / targetW.coerceAtLeast(1e-4f), maxH / desiredH.coerceAtLeast(1e-4f))
+                finalW = (targetW * scale).coerceAtLeast(minSpan)
+                finalH = (finalW / normAspect).coerceAtLeast(minSpan)
+            }
+            when (handle) {
+                CropHandle.TOP_LEFT -> { l = (r - finalW).coerceAtLeast(0f); t = (b - finalH).coerceAtLeast(0f) }
+                CropHandle.TOP_RIGHT -> { r = (l + finalW).coerceAtMost(1f); t = (b - finalH).coerceAtLeast(0f) }
+                CropHandle.BOTTOM_LEFT -> { l = (r - finalW).coerceAtLeast(0f); b = (t + finalH).coerceAtMost(1f) }
+                CropHandle.BOTTOM_RIGHT -> { r = (l + finalW).coerceAtMost(1f); b = (t + finalH).coerceAtMost(1f) }
+                CropHandle.LEFT -> {
+                    l = (r - finalW).coerceAtLeast(0f)
+                    val cy = (t + b) * 0.5f
+                    t = (cy - finalH * 0.5f).coerceIn(0f, (1f - finalH).coerceAtLeast(0f))
+                    b = (t + finalH).coerceAtMost(1f)
+                }
+                CropHandle.RIGHT -> {
+                    r = (l + finalW).coerceAtMost(1f)
+                    val cy = (t + b) * 0.5f
+                    t = (cy - finalH * 0.5f).coerceIn(0f, (1f - finalH).coerceAtLeast(0f))
+                    b = (t + finalH).coerceAtMost(1f)
+                }
+                CropHandle.TOP -> {
+                    t = (b - finalH).coerceAtLeast(0f)
+                    val cx = (l + r) * 0.5f
+                    l = (cx - finalW * 0.5f).coerceIn(0f, (1f - finalW).coerceAtLeast(0f))
+                    r = (l + finalW).coerceAtMost(1f)
+                }
+                CropHandle.BOTTOM -> {
+                    b = (t + finalH).coerceAtMost(1f)
+                    val cx = (l + r) * 0.5f
+                    l = (cx - finalW * 0.5f).coerceIn(0f, (1f - finalW).coerceAtLeast(0f))
+                    r = (l + finalW).coerceAtMost(1f)
+                }
+                CropHandle.MOVE -> Unit
+            }
+        }
+
+        return listOf(
+            l.coerceIn(0f, 1f - minSpan),
+            t.coerceIn(0f, 1f - minSpan),
+            r.coerceIn(minSpan, 1f),
+            b.coerceIn(minSpan, 1f),
+        )
     }
 }
 

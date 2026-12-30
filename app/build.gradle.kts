@@ -177,6 +177,7 @@ dependencies {
     implementation(libs.play.services.mlkit.subject.segmentation)
     implementation(libs.play.services.mlkit.text.recognition)
     implementation(libs.play.services.mlkit.document.scanner)
+    implementation(libs.mlkit.image.labeling)
 
     implementation(libs.coil.compose)
     implementation(libs.coil.video)

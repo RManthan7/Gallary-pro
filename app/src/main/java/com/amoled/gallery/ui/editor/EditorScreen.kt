@@ -33,12 +33,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Redo
@@ -53,6 +57,7 @@ import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DocumentScanner
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Flip
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
@@ -83,10 +88,13 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -105,6 +113,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -201,6 +210,7 @@ fun EditorScreen(
     var isProcessingAi by remember { mutableStateOf(false) }
     var processingLabel by remember { mutableStateOf("") }
     var showTextDialog by remember { mutableStateOf(false) }
+    var showSketchPromptBar by remember(item.uriString) { mutableStateOf(false) }
 
     var stickerPreview by remember { mutableStateOf<ExtractedSticker?>(null) }
     var removeBgOutput by remember { mutableStateOf<SegmentationOutput?>(null) }
@@ -343,7 +353,7 @@ fun EditorScreen(
         if (isProcessingAi) return
         scope.launch {
             isProcessingAi = true
-            processingLabel = "Analyzing pixels & OCR..."
+            processingLabel = "Analyzing photo with Vision AI..."
             try {
                 promptVariationSeed = seed
                 generatedPrompts = ImagePromptGenerator.generate(
@@ -351,6 +361,8 @@ fun EditorScreen(
                     item = item,
                     cachedOcrText = ocrText,
                     variationSeed = seed,
+                    cloudEndpoint = sketchCloudEndpoint,
+                    cloudApiKey = sketchCloudApiKey,
                 )
             } catch (e: Exception) {
                 onNotify("Prompt generator failed: ${e.message ?: "Error"}")
@@ -529,10 +541,14 @@ fun EditorScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(AmoledPalette.Scrim),
+            .background(AmoledPalette.Scrim)
+            .imePadding(),
+    ) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
     ) {
         // Sleek minimal top bar
         Row(
@@ -885,25 +901,6 @@ fun EditorScreen(
                                 drawSmoothStroke(activeErasePoints, AmoledPalette.Error, 0.55f, state.eraseBrushWidthFraction)
                             }
                         }
-
-                        if (state.activeTool == EditorTool.CROP && !isComparingOriginal) {
-                            val left = state.cropLeft * size.width
-                            val top = state.cropTop * size.height
-                            val right = state.cropRight * size.width
-                            val bottom = state.cropBottom * size.height
-                            drawRect(
-                                color = AmoledPalette.Primary,
-                                topLeft = Offset(left, top),
-                                size = Size(right - left, bottom - top),
-                                style = Stroke(width = 2.5f),
-                            )
-                            val thirdW = (right - left) / 3f
-                            val thirdH = (bottom - top) / 3f
-                            for (i in 1..2) {
-                                drawLine(AmoledPalette.Primary.copy(alpha = 0.42f), Offset(left + thirdW * i, top), Offset(left + thirdW * i, bottom), 1.5f)
-                                drawLine(AmoledPalette.Primary.copy(alpha = 0.42f), Offset(left, top + thirdH * i), Offset(right, top + thirdH * i), 1.5f)
-                            }
-                        }
                     }
 
                     if (!isComparingOriginal) {
@@ -960,6 +957,22 @@ fun EditorScreen(
                     }
                 }
 
+                // Shared interactive Crop overlay for BOTH Photo and Video editors
+                if (state.activeTool == EditorTool.CROP && !isComparingOriginal) {
+                    InteractiveCropOverlay(
+                        cropLeft = state.cropLeft,
+                        cropTop = state.cropTop,
+                        cropRight = state.cropRight,
+                        cropBottom = state.cropBottom,
+                        lockedRatio = state.cropPreset.ratio,
+                        canvasAspect = canvasAspect,
+                        onCropChange = { l, t, r, b ->
+                            state = state.copy(cropLeft = l, cropTop = t, cropRight = r, cropBottom = b)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
                 if (isProcessingAi) {
                     Box(
                         modifier = Modifier
@@ -1000,7 +1013,7 @@ fun EditorScreen(
                 when (activeTool) {
                     EditorTool.CROP -> CompactCropDock(
                         state = state,
-                        imageAspect = if (item.width > 0 && item.height > 0) item.width.toFloat() / item.height.toFloat() else 1f,
+                        imageAspect = canvasAspect,
                         onUpdate = { state = it },
                     )
 
@@ -1029,7 +1042,7 @@ fun EditorScreen(
                             else onNotify("Configure BYOK API in Settings → On-Device AI to use cloud")
                         },
                         onSelectSketchStyle = { sketchStyle = it },
-                        onSketchPromptChange = { sketchPrompt = it },
+                        onOpenPromptBar = { showSketchPromptBar = true },
                         onRenderSketch = ::triggerSketchRender,
                         onUpdate = { state = it },
                         onUndo = {
@@ -1194,7 +1207,7 @@ fun EditorScreen(
     }
 
     if (showTextDialog) {
-        AddTextOverlayDialog(
+        FloatingTextInputBar(
             onDismiss = { showTextDialog = false },
             onConfirm = { text, font, sizeSp, color ->
                 showTextDialog = false
@@ -1204,8 +1217,28 @@ fun EditorScreen(
                 )
                 state = state.copy(textOverlays = state.textOverlays + overlay, selectedTextId = overlay.id)
             },
+            modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
+
+    if (showSketchPromptBar) {
+        FloatingSketchPromptBar(
+            initialPrompt = sketchPrompt,
+            isCloudMode = isCloudSketchReady && preferCloudSketch,
+            onDismiss = { showSketchPromptBar = false },
+            onDone = { updated ->
+                sketchPrompt = updated
+                showSketchPromptBar = false
+            },
+            onRender = { updated ->
+                sketchPrompt = updated
+                showSketchPromptBar = false
+                triggerSketchRender()
+            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+    } // end imePadding root Box
 
     stickerPreview?.let { sticker ->
         StickerPreviewDialog(
@@ -1628,7 +1661,7 @@ private fun CompactDrawDock(
     preferCloud: Boolean,
     onTogglePreferCloud: () -> Unit,
     onSelectSketchStyle: (SketchStyle) -> Unit,
-    onSketchPromptChange: (String) -> Unit,
+    onOpenPromptBar: () -> Unit,
     onRenderSketch: () -> Unit,
     onUpdate: (EditorState) -> Unit,
     onUndo: () -> Unit,
@@ -1644,6 +1677,8 @@ private fun CompactDrawDock(
                         text = style.label,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
@@ -1692,52 +1727,99 @@ private fun CompactDrawDock(
                 modifier = Modifier.weight(1f).height(28.dp),
             )
         }
-        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = if (isCloudConfigured && preferCloud) "BYOK" else "Local",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (isCloudConfigured && preferCloud) AmoledPalette.OnPrimary else AmoledPalette.Primary,
+        // Horizontal style chips with generous inner scroll padding and edge fades so text is never clipped
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .background(if (isCloudConfigured && preferCloud) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
-                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), CircleShape)
-                    .clickable(onClick = onTogglePreferCloud)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-            )
-            SketchStyle.entries.forEach { style ->
-                val selected = sketchStyle == style
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = style.label,
+                    text = if (isCloudConfigured && preferCloud) "BYOK" else "Local",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnPrimaryContainer,
+                    color = if (isCloudConfigured && preferCloud) AmoledPalette.OnPrimary else AmoledPalette.Primary,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(if (selected) AmoledPalette.Primary else AmoledPalette.PrimaryContainer)
-                        .clickable { onSelectSketchStyle(style) }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                        .background(if (isCloudConfigured && preferCloud) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                        .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), CircleShape)
+                        .clickable(onClick = onTogglePreferCloud)
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                )
+                SketchStyle.entries.forEach { style ->
+                    val selected = sketchStyle == style
+                    Text(
+                        text = style.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnPrimaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) AmoledPalette.Primary else AmoledPalette.PrimaryContainer)
+                            .clickable { onSelectSketchStyle(style) }
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(8.dp)
+                    .height(28.dp)
+                    .background(Brush.horizontalGradient(listOf(AmoledPalette.SurfaceContainerLow, Color.Transparent))),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(14.dp)
+                    .height(28.dp)
+                    .background(Brush.horizontalGradient(listOf(Color.Transparent, AmoledPalette.SurfaceContainerLow))),
+            )
+        }
+        // Compact clickable prompt bar that opens the floating keyboard-aware input bar directly above IME
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(AmoledRadius.Md))
+                    .background(AmoledPalette.SurfaceContainerHigh)
+                    .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md))
+                    .clickable(onClick = onOpenPromptBar)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Edit,
+                    contentDescription = "Edit style prompt",
+                    tint = if (sketchPrompt.isBlank()) AmoledPalette.OnSurfaceVariant else AmoledPalette.Primary,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = sketchPrompt.ifBlank { "Optional style prompt..." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (sketchPrompt.isBlank()) AmoledPalette.OnSurfaceVariant else AmoledPalette.OnSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(
-                value = sketchPrompt,
-                onValueChange = onSketchPromptChange,
-                placeholder = { Text("Optional style prompt...", style = MaterialTheme.typography.bodySmall) },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodySmall.copy(color = AmoledPalette.OnSurface),
-                modifier = Modifier.weight(1f),
-            )
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(AmoledPalette.Primary)
                     .clickable(onClick = onRenderSketch)
-                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
             ) {
                 Text(
                     text = if (isCloudConfigured && preferCloud) "Cloud" else "Render",
                     style = MaterialTheme.typography.labelMedium,
                     color = AmoledPalette.OnPrimary,
+                    maxLines = 1,
                 )
             }
         }
@@ -1765,6 +1847,15 @@ private fun CompactBlurDock(
         return
     }
     val isAutoPortrait = state.privacyBlurMode == PrivacyBlurMode.AUTO_PORTRAIT
+    val shortEngineLabel = remember(portraitEngineLabel) {
+        when {
+            portraitEngineLabel.contains("Selfie", ignoreCase = true) -> "Selfie AI"
+            portraitEngineLabel.contains("DeepLab", ignoreCase = true) -> "DeepLab AI"
+            portraitEngineLabel.contains("ML Kit", ignoreCase = true) -> "ML Kit AI"
+            portraitEngineLabel.isNotBlank() -> portraitEngineLabel.take(14)
+            else -> "AI Ready"
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1784,6 +1875,7 @@ private fun CompactBlurDock(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
                         maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
@@ -1837,56 +1929,66 @@ private fun CompactBlurDock(
                 )
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (isAutoPortrait) {
+        if (isAutoPortrait) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f),
                 ) {
                     if (isSegmentingPortrait) {
                         CircularProgressIndicator(
                             color = AmoledPalette.Primary,
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(12.dp),
                         )
                     }
                     Text(
                         text = when {
                             isSegmentingPortrait -> "Segmenting subject..."
-                            portraitReady && portraitEngineLabel.isNotBlank() -> "$portraitEngineLabel · Hold to compare"
-                            portraitReady -> "Ready · Hold to compare"
-                            else -> "Tap Reset to retry AI"
+                            portraitReady -> "$shortEngineLabel · Hold to compare"
+                            else -> "Tap Reset to retry"
                         },
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
                         color = AmoledPalette.OnSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(
-                        onClick = onResetPortrait,
-                        enabled = !isSegmentingPortrait && portraitReady,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("Reset", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurface)
-                    }
-                    Button(
-                        onClick = onApplyBlur,
-                        enabled = !isSegmentingPortrait && portraitReady,
-                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Text(" Apply", style = MaterialTheme.typography.labelMedium)
-                    }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onResetPortrait,
+                    enabled = !isSegmentingPortrait && portraitReady,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp),
+                ) {
+                    Text("Reset", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurface, maxLines = 1)
                 }
-            } else {
+                Button(
+                    onClick = onApplyBlur,
+                    enabled = !isSegmentingPortrait && portraitReady,
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp),
+                ) {
+                    Icon(Icons.Outlined.BlurOn, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Text(" Apply", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     text = "Brush faces, plates, or text to redact",
                     style = MaterialTheme.typography.bodySmall,
@@ -2055,46 +2157,328 @@ private fun StickerPreviewDialog(
 }
 
 @Composable
-private fun AddTextOverlayDialog(
+private fun InteractiveCropOverlay(
+    cropLeft: Float,
+    cropTop: Float,
+    cropRight: Float,
+    cropBottom: Float,
+    lockedRatio: Float?,
+    canvasAspect: Float,
+    onCropChange: (Float, Float, Float, Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val latestL by rememberUpdatedState(cropLeft)
+    val latestT by rememberUpdatedState(cropTop)
+    val latestR by rememberUpdatedState(cropRight)
+    val latestB by rememberUpdatedState(cropBottom)
+    val latestRatio by rememberUpdatedState(lockedRatio)
+    val latestAspect by rememberUpdatedState(canvasAspect)
+    val latestOnChange by rememberUpdatedState(onCropChange)
+    var activeHandle by remember { mutableStateOf<CropHandle?>(null) }
+
+    Canvas(
+        modifier = modifier.pointerInput(Unit) {
+            detectDragGestures(
+                onDragStart = { start ->
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val h = size.height.toFloat().coerceAtLeast(1f)
+                    val l = latestL * w
+                    val t = latestT * h
+                    val r = latestR * w
+                    val b = latestB * h
+                    val cornerRadius = 36.dp.toPx()
+                    val edgeTol = 28.dp.toPx()
+
+                    fun near(ax: Float, ay: Float): Boolean {
+                        val dx = start.x - ax
+                        val dy = start.y - ay
+                        return dx * dx + dy * dy <= cornerRadius * cornerRadius
+                    }
+
+                    activeHandle = when {
+                        near(l, t) -> CropHandle.TOP_LEFT
+                        near(r, t) -> CropHandle.TOP_RIGHT
+                        near(l, b) -> CropHandle.BOTTOM_LEFT
+                        near(r, b) -> CropHandle.BOTTOM_RIGHT
+                        start.y in (t - edgeTol)..(b + edgeTol) && kotlin.math.abs(start.x - l) <= edgeTol -> CropHandle.LEFT
+                        start.y in (t - edgeTol)..(b + edgeTol) && kotlin.math.abs(start.x - r) <= edgeTol -> CropHandle.RIGHT
+                        start.x in (l - edgeTol)..(r + edgeTol) && kotlin.math.abs(start.y - t) <= edgeTol -> CropHandle.TOP
+                        start.x in (l - edgeTol)..(r + edgeTol) && kotlin.math.abs(start.y - b) <= edgeTol -> CropHandle.BOTTOM
+                        start.x in l..r && start.y in t..b -> CropHandle.MOVE
+                        else -> null
+                    }
+                },
+                onDragEnd = { activeHandle = null },
+                onDragCancel = { activeHandle = null },
+                onDrag = { change, dragAmount ->
+                    val handle = activeHandle ?: return@detectDragGestures
+                    change.consume()
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val h = size.height.toFloat().coerceAtLeast(1f)
+                    val next = CropBoundsMath.dragCrop(
+                        left = latestL,
+                        top = latestT,
+                        right = latestR,
+                        bottom = latestB,
+                        dx = dragAmount.x / w,
+                        dy = dragAmount.y / h,
+                        handle = handle,
+                        lockedRatio = latestRatio,
+                        imageAspect = latestAspect,
+                    )
+                    latestOnChange(next[0], next[1], next[2], next[3])
+                },
+            )
+        },
+    ) {
+        val left = (cropLeft * size.width).coerceIn(0f, size.width)
+        val top = (cropTop * size.height).coerceIn(0f, size.height)
+        val right = (cropRight * size.width).coerceIn(left, size.width)
+        val bottom = (cropBottom * size.height).coerceIn(top, size.height)
+        val boxW = (right - left).coerceAtLeast(1f)
+        val boxH = (bottom - top).coerceAtLeast(1f)
+
+        // 1. Crisp darkened scrim outside crop box (4 solid rects work reliably over VideoView & Compose Image)
+        val scrim = Color.Black.copy(alpha = 0.62f)
+        if (top > 0f) drawRect(scrim, topLeft = Offset.Zero, size = Size(size.width, top))
+        if (bottom < size.height) drawRect(scrim, topLeft = Offset(0f, bottom), size = Size(size.width, size.height - bottom))
+        if (left > 0f) drawRect(scrim, topLeft = Offset(0f, top), size = Size(left, boxH))
+        if (right < size.width) drawRect(scrim, topLeft = Offset(right, top), size = Size(size.width - right, boxH))
+
+        // 2. Rule-of-thirds grid strictly inside crop box
+        val thirdW = boxW / 3f
+        val thirdH = boxH / 3f
+        val gridColor = Color.White.copy(alpha = if (activeHandle != null) 0.55f else 0.35f)
+        for (i in 1..2) {
+            drawLine(gridColor, Offset(left + thirdW * i, top), Offset(left + thirdW * i, bottom), strokeWidth = 1.dp.toPx())
+            drawLine(gridColor, Offset(left, top + thirdH * i), Offset(right, top + thirdH * i), strokeWidth = 1.dp.toPx())
+        }
+
+        // 3. Bold bright crop border with thin dark halo for visibility on bright skies & white docs
+        drawRect(
+            color = Color.Black.copy(alpha = 0.5f),
+            topLeft = Offset(left, top),
+            size = Size(boxW, boxH),
+            style = Stroke(width = 3.5.dp.toPx()),
+        )
+        drawRect(
+            color = AmoledPalette.Primary,
+            topLeft = Offset(left, top),
+            size = Size(boxW, boxH),
+            style = Stroke(width = 2.dp.toPx()),
+        )
+
+        // 4. Bold L-shaped corner drag handles
+        val handleLen = minOf(24.dp.toPx(), boxW * 0.28f, boxH * 0.28f)
+        val handleStroke = 4.dp.toPx()
+        val handleColor = Color.White
+        // Top-left
+        drawLine(handleColor, Offset(left, top), Offset(left + handleLen, top), handleStroke, cap = StrokeCap.Round)
+        drawLine(handleColor, Offset(left, top), Offset(left, top + handleLen), handleStroke, cap = StrokeCap.Round)
+        // Top-right
+        drawLine(handleColor, Offset(right - handleLen, top), Offset(right, top), handleStroke, cap = StrokeCap.Round)
+        drawLine(handleColor, Offset(right, top), Offset(right, top + handleLen), handleStroke, cap = StrokeCap.Round)
+        // Bottom-left
+        drawLine(handleColor, Offset(left, bottom), Offset(left + handleLen, bottom), handleStroke, cap = StrokeCap.Round)
+        drawLine(handleColor, Offset(left, bottom - handleLen), Offset(left, bottom), handleStroke, cap = StrokeCap.Round)
+        // Bottom-right
+        drawLine(handleColor, Offset(right - handleLen, bottom), Offset(right, bottom), handleStroke, cap = StrokeCap.Round)
+        drawLine(handleColor, Offset(right, bottom - handleLen), Offset(right, bottom), handleStroke, cap = StrokeCap.Round)
+
+        // 5. Crisp midpoint edge grip bars
+        val edgeBarLen = minOf(22.dp.toPx(), boxW * 0.25f, boxH * 0.25f)
+        val edgeStroke = 3.dp.toPx()
+        val midX = (left + right) * 0.5f
+        val midY = (top + bottom) * 0.5f
+        drawLine(AmoledPalette.Primary, Offset(midX - edgeBarLen / 2f, top), Offset(midX + edgeBarLen / 2f, top), edgeStroke, cap = StrokeCap.Round)
+        drawLine(AmoledPalette.Primary, Offset(midX - edgeBarLen / 2f, bottom), Offset(midX + edgeBarLen / 2f, bottom), edgeStroke, cap = StrokeCap.Round)
+        drawLine(AmoledPalette.Primary, Offset(left, midY - edgeBarLen / 2f), Offset(left, midY + edgeBarLen / 2f), edgeStroke, cap = StrokeCap.Round)
+        drawLine(AmoledPalette.Primary, Offset(right, midY - edgeBarLen / 2f), Offset(right, midY + edgeBarLen / 2f), edgeStroke, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun FloatingTextInputBar(
     onDismiss: () -> Unit,
     onConfirm: (String, EditorTextFont, Float, Color) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     var text by remember { mutableStateOf("") }
     var font by remember { mutableStateOf(EditorTextFont.BOLD_DISPLAY) }
-    var sizeSp by remember { mutableStateOf(24f) }
+    var sizeSp by remember { mutableFloatStateOf(24f) }
     var color by remember { mutableStateOf(AmoledPalette.Primary) }
+    val focusRequester = remember { FocusRequester() }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = AmoledPalette.SurfaceContainer,
-        title = { Text("Add Text Layer", color = AmoledPalette.OnSurface) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Text") }, singleLine = true)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    EditorTextFont.entries.forEach { candidate ->
-                        val selected = font == candidate
-                        Text(
-                            text = candidate.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
-                            modifier = Modifier.clip(CircleShape).background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh).clickable { font = candidate }.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-                Slider(value = sizeSp, onValueChange = { sizeSp = it }, valueRange = 14f..48f, colors = SliderDefaults.colors(thumbColor = AmoledPalette.Primary, activeTrackColor = AmoledPalette.Primary, inactiveTrackColor = AmoledPalette.SurfaceContainerHigh))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EditorState.ColorSwatches.forEach { swatch ->
-                        Box(modifier = Modifier.size(24.dp).clip(CircleShape).background(swatch).border(if (color == swatch) 2.5.dp else 1.dp, if (color == swatch) AmoledPalette.Primary else AmoledPalette.Outline, CircleShape).clickable { color = swatch })
-                    }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(60L)
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(AmoledPalette.SurfaceContainer.copy(alpha = 0.98f))
+            .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.35f), RoundedCornerShape(topStart = AmoledRadius.Lg, topEnd = AmoledRadius.Lg))
+            .clip(RoundedCornerShape(topStart = AmoledRadius.Lg, topEnd = AmoledRadius.Lg))
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+            }
+            Row(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                EditorTextFont.entries.forEach { candidate ->
+                    val selected = font == candidate
+                    Text(
+                        text = candidate.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                            .clickable { font = candidate }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
                 }
             }
-        },
-        confirmButton = {
-            Button(onClick = { if (text.isNotBlank()) onConfirm(text.trim(), font, sizeSp, color) }, enabled = text.isNotBlank(), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary)) { Text("Add") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = AmoledPalette.OnSurfaceVariant) }
-        },
-    )
+            Button(
+                onClick = { if (text.isNotBlank()) onConfirm(text.trim(), font, sizeSp, color) },
+                enabled = text.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Text("Done", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = { Text("Type text overlay...") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(
+                onDone = { if (text.isNotBlank()) onConfirm(text.trim(), font, sizeSp, color) }
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            EditorState.ColorSwatches.forEach { swatch ->
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(swatch)
+                        .border(if (color == swatch) 2.5.dp else 1.dp, if (color == swatch) AmoledPalette.Primary else AmoledPalette.Outline, CircleShape)
+                        .clickable { color = swatch },
+                )
+            }
+            Slider(
+                value = sizeSp,
+                onValueChange = { sizeSp = it },
+                valueRange = 14f..48f,
+                colors = SliderDefaults.colors(
+                    thumbColor = AmoledPalette.Primary,
+                    activeTrackColor = AmoledPalette.Primary,
+                    inactiveTrackColor = AmoledPalette.SurfaceContainerHigh,
+                ),
+                modifier = Modifier.weight(1f).height(26.dp),
+            )
+            Text("${sizeSp.toInt()}sp", style = MonoSmTextStyle, color = AmoledPalette.Primary)
+        }
+    }
+}
+
+@Composable
+private fun FloatingSketchPromptBar(
+    initialPrompt: String,
+    isCloudMode: Boolean,
+    onDismiss: () -> Unit,
+    onDone: (String) -> Unit,
+    onRender: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var text by remember(initialPrompt) { mutableStateOf(initialPrompt) }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(60L)
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(AmoledPalette.SurfaceContainer.copy(alpha = 0.98f))
+            .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.35f), RoundedCornerShape(topStart = AmoledRadius.Lg, topEnd = AmoledRadius.Lg))
+            .clip(RoundedCornerShape(topStart = AmoledRadius.Lg, topEnd = AmoledRadius.Lg))
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+            }
+            Text(
+                text = if (isCloudMode) "Cloud Style Prompt" else "Style Prompt",
+                style = MaterialTheme.typography.labelLarge,
+                color = AmoledPalette.OnSurface,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { onDone(text.trim()) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text("Done", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurface)
+                }
+                Button(
+                    onClick = { onRender(text.trim()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Primary, contentColor = AmoledPalette.OnPrimary),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text(if (isCloudMode) "Cloud" else "Render", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = { Text("Describe the look, e.g. neon sunset reflections...") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDone(text.trim()) }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester),
+        )
+    }
 }

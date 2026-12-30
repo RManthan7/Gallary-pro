@@ -76,7 +76,7 @@ class TfliteSegmentationEngine(context: Context) {
             if (mask != null) {
                 val fgRatio = foregroundRatio(mask)
                 if (fgRatio in 0.06f..0.94f) {
-                    val cutout = applyUpscaledMask(source, mask.data, mask.width, mask.height)
+                    val cutout = applyUpscaledMask(source, mask.data, mask.width, mask.height, lowCut = 0.14f, highCut = 0.86f)
                     return@synchronized cutout to "TFLite Selfie AI"
                 }
             }
@@ -89,7 +89,7 @@ class TfliteSegmentationEngine(context: Context) {
             if (mask != null) {
                 val fgRatio = foregroundRatio(mask)
                 if (fgRatio in 0.04f..0.95f) {
-                    val cutout = applyUpscaledMask(source, mask.data, mask.width, mask.height)
+                    val cutout = applyUpscaledMask(source, mask.data, mask.width, mask.height, lowCut = 0.22f, highCut = 0.78f)
                     return@synchronized cutout to "TFLite DeepLab-v3"
                 }
             }
@@ -179,10 +179,37 @@ class TfliteSegmentationEngine(context: Context) {
             val pBg = exp((logits[0] - maxL).toDouble()).toFloat() / max(1e-6f, sumExp)
             mask[i] = (1f - pBg).coerceIn(0f, 1f)
         }
-        FloatMask(mask, w, h)
+        // Smooth stride-8 blockiness from DeepLab-v3 with a fast 3x3 Gaussian kernel (1-2-1)
+        val smoothed = smoothMask3x3(mask, w, h)
+        FloatMask(smoothed, w, h)
     }.getOrNull()
 
-    private fun applyUpscaledMask(source: Bitmap, mask: FloatArray, mw: Int, mh: Int): Bitmap {
+    private fun smoothMask3x3(src: FloatArray, w: Int, h: Int): FloatArray {
+        val out = FloatArray(src.size)
+        for (y in 0 until h) {
+            val y0 = max(0, y - 1)
+            val y2 = min(h - 1, y + 1)
+            for (x in 0 until w) {
+                val x0 = max(0, x - 1)
+                val x2 = min(w - 1, x + 1)
+                val sum =
+                    src[y0 * w + x0] + src[y0 * w + x] * 2f + src[y0 * w + x2] +
+                    src[y * w + x0] * 2f + src[y * w + x] * 4f + src[y * w + x2] * 2f +
+                    src[y2 * w + x0] + src[y2 * w + x] * 2f + src[y2 * w + x2]
+                out[y * w + x] = (sum / 16f).coerceIn(0f, 1f)
+            }
+        }
+        return out
+    }
+
+    private fun applyUpscaledMask(
+        source: Bitmap,
+        mask: FloatArray,
+        mw: Int,
+        mh: Int,
+        lowCut: Float = 0.16f,
+        highCut: Float = 0.84f,
+    ): Bitmap {
         val w = source.width
         val h = source.height
         val src = IntArray(w * h)
@@ -191,6 +218,7 @@ class TfliteSegmentationEngine(context: Context) {
 
         val sx = (mw - 1).toFloat() / max(1, w - 1)
         val sy = (mh - 1).toFloat() / max(1, h - 1)
+        val span = max(0.05f, highCut - lowCut)
 
         for (y in 0 until h) {
             val fy = y * sy
@@ -208,10 +236,14 @@ class TfliteSegmentationEngine(context: Context) {
                 val top = mask[mRow0 + x0] * (1f - dx) + mask[mRow0 + x1] * dx
                 val bot = mask[mRow1 + x0] * (1f - dx) + mask[mRow1 + x1] * dx
                 val conf = top * (1f - dy) + bot * dy
+                // Smoothstep curve produces softer hair/shoulder feathering without halo steps
                 val shaped = when {
-                    conf <= 0.14f -> 0f
-                    conf >= 0.86f -> 1f
-                    else -> (conf - 0.14f) / 0.72f
+                    conf <= lowCut -> 0f
+                    conf >= highCut -> 1f
+                    else -> {
+                        val t = ((conf - lowCut) / span).coerceIn(0f, 1f)
+                        t * t * (3f - 2f * t)
+                    }
                 }
                 val a = (shaped * 255f).toInt().coerceIn(0, 255)
                 val px = src[rowOff + x]
