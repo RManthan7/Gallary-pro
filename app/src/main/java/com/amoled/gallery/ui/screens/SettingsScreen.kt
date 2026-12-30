@@ -45,11 +45,12 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material3.AlertDialog
@@ -80,16 +81,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.StartupTab
 import com.amoled.gallery.phase2.FaceScanProgress
 import com.amoled.gallery.phase2.OcrScanProgress
 import com.amoled.gallery.ui.theme.AccentPresets
 import com.amoled.gallery.ui.theme.AmoledPalette
-import com.amoled.gallery.ui.theme.AmoledRadius
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
 import com.amoled.gallery.video.AudioBalanceMath
@@ -130,13 +133,21 @@ fun SettingsScreen(
     onClearCache: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showByokDialog by remember { mutableStateOf(false) }
     var showCustomHexDialog by remember { mutableStateOf(false) }
-    var aiSectionExpanded by remember { mutableStateOf(true) }
+    var aiExpanded by remember { mutableStateOf(true) }
 
     val activeHex = AccentPresets.normalizeHex(settings.accentHex)
     val activePreset = AccentPresets.All.firstOrNull { it.hex.equals(activeHex, ignoreCase = true) }
     val aiBusy = faceScanProgress.isRunning || ocrProgress.isRunning
+
+    val versionLabel = remember(context) {
+        runCatching {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            "v${pi.versionName ?: "1.0"}"
+        }.getOrDefault("v1.0")
+    }
 
     LazyColumn(
         modifier = modifier
@@ -146,11 +157,11 @@ fun SettingsScreen(
             start = AmoledSpacing.PageMargin,
             end = AmoledSpacing.PageMargin,
             top = 12.dp,
-            bottom = 32.dp,
+            bottom = 40.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // Header
+        // Minimal top header
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
@@ -159,10 +170,9 @@ fun SettingsScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(CircleShape)
-                        .background(AmoledPalette.SurfaceContainerHigh)
-                        .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+                        .background(AmoledPalette.SurfaceContainer)
                         .clickable(onClick = onBack),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -179,86 +189,82 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.headlineMedium,
                         color = AmoledPalette.OnSurface,
                     )
-                    Text(
-                        text = "Gallary · AMOLED Studio Preferences",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AmoledPalette.OnSurfaceVariant,
-                    )
                 }
+                Text(
+                    text = "Gallary",
+                    style = MonoSmTextStyle,
+                    color = AmoledPalette.Primary,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(AmoledPalette.PrimaryContainer.copy(alpha = 0.65f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
             }
         }
 
-        // 1. Appearance & Startup (with Accent Theme Picker)
+        // 1. Appearance & Accent Color
         item {
-            SettingsSectionCard(
-                icon = Icons.Outlined.Palette,
-                title = "Appearance & Startup",
-                subtitle = "Pure AMOLED black with custom accent",
-            ) {
-                // Accent Color Picker
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SettingsGroup(title = "Appearance & Accent Color") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Column {
+                        RowIcon(Icons.Outlined.Palette, tint = AmoledPalette.Primary)
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Accent Color",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
+                                style = MaterialTheme.typography.bodyLarge,
                                 color = AmoledPalette.OnSurface,
                             )
                             Text(
-                                text = activePreset?.name ?: "Custom Hex",
+                                text = "${activePreset?.name ?: "Custom"} · $activeHex",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AmoledPalette.OnSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Box(
                             modifier = Modifier
+                                .size(16.dp)
                                 .clip(CircleShape)
-                                .background(AmoledPalette.PrimaryContainer)
-                                .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.55f), CircleShape)
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = activeHex,
-                                style = MonoSmTextStyle,
-                                color = AmoledPalette.OnPrimaryContainer,
-                            )
-                        }
+                                .background(AmoledPalette.Primary),
+                        )
                     }
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(start = 36.dp)
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AccentPresets.All.forEach { preset ->
-                            val selected = preset.hex.equals(activeHex, ignoreCase = true)
-                            AccentSwatchButton(
+                            AccentSwatch(
                                 color = preset.color,
-                                selected = selected,
+                                selected = preset.hex.equals(activeHex, ignoreCase = true),
                                 contentDescription = preset.name,
                                 onClick = { onAccentHexChange(preset.hex) },
                             )
                         }
-                        // Custom Hex Button
-                        val isCustomSelected = activePreset == null
+                        val isCustom = activePreset == null
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isCustomSelected) AccentPresets.colorForHex(activeHex)
+                                    if (isCustom) AccentPresets.colorForHex(activeHex)
                                     else AmoledPalette.SurfaceContainerHigh
                                 )
                                 .border(
-                                    width = if (isCustomSelected) 2.5.dp else 1.dp,
-                                    color = if (isCustomSelected) AmoledPalette.OnSurface else AmoledPalette.Outline,
+                                    width = if (isCustom) 2.dp else 1.dp,
+                                    color = if (isCustom) AmoledPalette.OnSurface else AmoledPalette.OutlineVariant,
                                     shape = CircleShape,
                                 )
                                 .clickable { showCustomHexDialog = true },
@@ -266,86 +272,38 @@ fun SettingsScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Add,
-                                contentDescription = "Custom hex color",
-                                tint = if (isCustomSelected) {
-                                    if (AccentPresets.colorForHex(activeHex).luminance() > 0.36f) Color.Black else Color.White
+                                contentDescription = "Custom hex",
+                                tint = if (isCustom && AccentPresets.colorForHex(activeHex).luminance() > 0.36f) {
+                                    Color.Black
                                 } else {
                                     AmoledPalette.OnSurface
                                 },
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                             )
                         }
-                    }
-
-                    // Live Mini Accent Preview Strip
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(AmoledRadius.Sm))
-                            .background(AmoledPalette.SurfaceContainerLow)
-                            .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Sm))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(AmoledPalette.Primary)
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = "Active",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmoledPalette.OnPrimary,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(6.dp)
-                                .clip(CircleShape)
-                                .background(AmoledPalette.SurfaceContainerHighest),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.68f)
-                                    .height(6.dp)
-                                    .clip(CircleShape)
-                                    .background(AmoledPalette.Primary),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .border(2.dp, AmoledPalette.Primary, CircleShape)
-                                .padding(3.dp)
-                                .background(AmoledPalette.Primary, CircleShape),
-                        )
                     }
                 }
 
-                SettingsDivider()
+                GroupDivider()
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        IconBadge(Icons.Outlined.GridView)
-                        Column {
-                            Text("Grid columns", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                            Text("Items per row in photo grids", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
-                        }
+                    RowIcon(Icons.Outlined.GridView)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Grid columns", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                        Text(
+                            "Photos per row",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmoledPalette.OnSurfaceVariant,
+                            maxLines = 1,
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(3, 4, 5).forEach { cols ->
-                            ChoicePill(
+                            MiniChoiceChip(
                                 label = cols.toString(),
                                 selected = settings.gridColumns == cols,
                                 onClick = { onGridColumnsChange(cols) },
@@ -354,25 +312,33 @@ fun SettingsScreen(
                     }
                 }
 
-                SettingsDivider()
+                GroupDivider()
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        IconBadge(Icons.Outlined.Tab)
+                        RowIcon(Icons.Outlined.Tab)
                         Column {
-                            Text("Default startup tab", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                            Text("Screen opened when Gallary launches", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                            Text("Startup tab", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                            Text(
+                                "Default screen on launch",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmoledPalette.OnSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         StartupTab.entries.forEach { tab ->
-                            ChoicePill(
+                            MiniChoiceChip(
                                 label = tab.label,
                                 selected = settings.defaultStartupTab == tab,
                                 onClick = { onDefaultStartupTabChange(tab) },
@@ -384,45 +350,40 @@ fun SettingsScreen(
             }
         }
 
-        // Audio & Earbuds (Left/Right balance, Mono downmix, System Accessibility shortcut)
+        // 2. Playback & Audio
         item {
-            val ctx = androidx.compose.ui.platform.LocalContext.current
-            SettingsSectionCard(
-                icon = Icons.Outlined.Headphones,
-                title = "Audio & Earbuds",
-                subtitle = "Per-video L/R balance & Bluetooth shortcut",
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsGroup(title = "Playback & Audio") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Column {
-                            Text("Left / Right Balance", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                            Text("Live ExoPlayer channel panning", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RowIcon(Icons.Outlined.Headphones, tint = AmoledPalette.Primary)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Earbud L / R Balance", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
                             Text(
-                                text = AudioBalanceMath.formatBalanceLabel(settings.audioBalance),
-                                style = MonoSmTextStyle,
-                                color = AmoledPalette.Primary,
-                            )
-                            Text(
-                                text = "Center",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmoledPalette.OnPrimaryContainer,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(AmoledPalette.PrimaryContainer)
-                                    .clickable { onAudioBalanceChange(0f) }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                "Live ExoPlayer stereo pan",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmoledPalette.OnSurfaceVariant,
+                                maxLines = 1,
                             )
                         }
+                        Text(
+                            text = AudioBalanceMath.formatBalanceLabel(settings.audioBalance),
+                            style = MonoSmTextStyle,
+                            color = AmoledPalette.Primary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { onAudioBalanceChange(0f) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
                     }
-
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -436,298 +397,117 @@ fun SettingsScreen(
                                 activeTrackColor = AmoledPalette.Primary,
                                 inactiveTrackColor = AmoledPalette.SurfaceContainerHighest,
                             ),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).height(32.dp),
                         )
                         Text("R", style = MonoSmTextStyle, color = AmoledPalette.OnSurfaceVariant)
                     }
                 }
 
-                SettingsDivider()
+                GroupDivider()
 
-                ToggleSettingRow(
+                SwitchRow(
                     icon = Icons.Outlined.GraphicEq,
-                    title = "Mono Audio (Downmix)",
-                    subtitle = "Merge stereo L+R channels for single-earbud listening",
+                    title = "Mono Audio",
+                    subtitle = "Combine L+R channels for one earbud",
                     checked = settings.monoAudioEnabled,
                     onCheckedChange = onMonoAudioChange,
                 )
 
-                SettingsNavRow(
+                GroupDivider()
+
+                NavRow(
                     icon = Icons.Outlined.Headphones,
                     title = "System Audio Balance",
-                    subtitle = "Open Android Accessibility for global Bluetooth earbuds",
-                    badgeText = "Open",
-                    onClick = { AudioBalanceMath.openSystemAudioBalanceSettings(ctx) },
+                    subtitle = "Global Bluetooth earbud settings",
+                    trailing = "Open",
+                    onClick = { AudioBalanceMath.openSystemAudioBalanceSettings(context) },
                 )
             }
         }
 
-        // 2. Privacy & Backup
+        // 3. Storage & Privacy
         item {
-            SettingsSectionCard(
-                icon = Icons.Outlined.Shield,
-                title = "Privacy & Backup",
-                subtitle = "Vault security, sharing hygiene & cloud",
-            ) {
-                ToggleSettingRow(
+            val cacheUsageFraction = remember(cacheSizeLabel, settings.cacheLimitGb) {
+                computeCacheFraction(cacheSizeLabel, settings.cacheLimitGb)
+            }
+            SettingsGroup(title = "Storage & Privacy") {
+                SwitchRow(
                     icon = Icons.Outlined.Lock,
                     title = "View hidden albums",
-                    subtitle = "Gallery-only hiding protected by biometric or PIN",
+                    subtitle = "Protected by biometric or Vault PIN",
                     checked = settings.showHiddenAlbums,
                     onCheckedChange = onToggleViewHiddenAlbums,
                 )
-                SettingsNavRow(
+                GroupDivider()
+
+                NavRow(
                     icon = Icons.Outlined.Key,
                     title = if (settings.hasPinConfigured) "Change Vault PIN" else "Set Vault PIN",
-                    subtitle = "Fallback lock when biometrics unavailable",
-                    badgeText = if (settings.hasPinConfigured) "Configured" else "Not set",
+                    subtitle = "Fallback lock for hidden albums",
+                    trailing = if (settings.hasPinConfigured) "Set" else "Off",
                     onClick = onConfigureVaultPin,
                 )
-                SettingsDivider()
+                GroupDivider()
 
-                ToggleSettingRow(
+                SwitchRow(
                     icon = Icons.Outlined.Security,
                     title = "Secure sharing",
-                    subtitle = "Strip GPS location & camera EXIF on share",
+                    subtitle = "Strip GPS & EXIF metadata on share",
                     checked = settings.secureSharingEnabled,
                     onCheckedChange = onSecureSharingChange,
                 )
-                SettingsDivider()
+                GroupDivider()
 
-                ToggleSettingRow(
+                SwitchRow(
                     icon = Icons.Outlined.Image,
-                    title = "Convert HEIF before sending",
-                    subtitle = "Auto-convert .heic/.heif images to JPEG",
+                    title = "Convert HEIF to JPEG",
+                    subtitle = "Auto-convert before sharing",
                     checked = settings.convertHeifToJpeg,
                     onCheckedChange = onConvertHeifChange,
                 )
-                SettingsDivider()
+                GroupDivider()
 
-                ToggleSettingRow(
+                SwitchRow(
                     icon = Icons.Outlined.CloudUpload,
                     title = "Google Photos backup",
-                    subtitle = "Cloud backup preference hook",
+                    subtitle = "Cloud sync preference hook",
                     checked = settings.googlePhotosBackupEnabled,
                     onCheckedChange = onGooglePhotosBackupChange,
                 )
-                SettingsDivider()
+                GroupDivider()
 
-                ToggleSettingRow(
+                SwitchRow(
                     icon = Icons.Outlined.History,
                     title = "On this day",
                     subtitle = "Show flashback memories card",
                     checked = settings.onThisDayEnabled,
                     onCheckedChange = onOnThisDayChange,
                 )
-            }
-        }
+                GroupDivider()
 
-        // 3. On-Device AI (Collapsible card with real progress bars)
-        item {
-            val chevronRotation by animateFloatAsState(
-                targetValue = if (aiSectionExpanded) 180f else 0f,
-                label = "ai_expand_chevron",
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(AmoledRadius.Md))
-                    .background(AmoledPalette.SurfaceContainer)
-                    .border(
-                        width = 1.dp,
-                        color = if (aiBusy) AmoledPalette.Primary.copy(alpha = 0.55f) else AmoledPalette.OutlineVariant,
-                        shape = RoundedCornerShape(AmoledRadius.Md),
-                    )
-                    .padding(14.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { aiSectionExpanded = !aiSectionExpanded },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                // Trash retention
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    IconBadge(Icons.Outlined.AutoAwesome, accent = true)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "On-Device AI",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = AmoledPalette.OnSurface,
-                        )
-                        Text(
-                            text = if (aiBusy) "Background indexing in progress..." else "$faceClusterCount people · $ocrIndexedCount OCR indexed",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AmoledPalette.OnSurfaceVariant,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (aiBusy) AmoledPalette.PrimaryContainer else AmoledPalette.SurfaceContainerHigh)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = if (aiBusy) "ACTIVE" else "LOCAL",
-                            style = MonoSmTextStyle,
-                            color = if (aiBusy) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Outlined.ExpandMore,
-                        contentDescription = if (aiSectionExpanded) "Collapse" else "Expand",
-                        tint = AmoledPalette.OnSurfaceVariant,
-                        modifier = Modifier.rotate(chevronRotation),
-                    )
-                }
-
-                AnimatedVisibility(
-                    visible = aiSectionExpanded,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(top = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        SettingsDivider()
-
-                        // People & Faces
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ToggleSettingRow(
-                                icon = Icons.Outlined.Face,
-                                title = "Auto-group Faces & HD",
-                                subtitle = if (faceScanProgress.isRunning) {
-                                    "Engine: ${faceScanProgress.engineLabel}"
-                                } else {
-                                    "$faceClusterCount people grouped locally"
-                                },
-                                checked = settings.autoGroupFacesAndHdP2,
-                                onCheckedChange = onAutoGroupFacesP2Change,
-                            )
-                            if (faceScanProgress.isRunning) {
-                                ScanProgressBar(
-                                    label = "Face Clustering",
-                                    processed = faceScanProgress.processedCount,
-                                    total = faceScanProgress.totalCount,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ActionPill(
-                                    label = if (faceScanProgress.isRunning) "Scanning..." else "Scan Faces",
-                                    enabled = !faceScanProgress.isRunning,
-                                    onClick = onScanFacesNow,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                SecondaryPill("Re-index", enabled = !faceScanProgress.isRunning, onClick = onReIndexFacesNow)
-                                SecondaryPill("Reset", enabled = !faceScanProgress.isRunning, onClick = onClearFaceIndex)
-                            }
-                        }
-
-                        SettingsDivider()
-
-                        // Smart Search / OCR
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                IconBadge(Icons.Outlined.DocumentScanner)
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Smart Search / OCR", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                                    Text(
-                                        text = if (ocrProgress.isRunning) {
-                                            "Extracting on-device text from photos..."
-                                        } else {
-                                            "$ocrIndexedCount photos indexed for text search & Smart Tags"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AmoledPalette.OnSurfaceVariant,
-                                    )
-                                }
-                            }
-                            if (ocrProgress.isRunning) {
-                                ScanProgressBar(
-                                    label = "OCR Indexing",
-                                    processed = ocrProgress.processedCount,
-                                    total = ocrProgress.totalCount,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ActionPill(
-                                    label = if (ocrProgress.isRunning) "Indexing..." else "Index OCR Text",
-                                    enabled = !ocrProgress.isRunning,
-                                    onClick = onScanOcrNow,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (ocrProgress.isRunning) {
-                                    SecondaryPill("Cancel", enabled = true, onClick = onCancelOcrScan)
-                                } else {
-                                    SecondaryPill("Clear", enabled = true, onClick = onClearOcrIndex)
-                                }
-                            }
-                        }
-
-                        SettingsDivider()
-
-                        SettingsNavRow(
-                            icon = Icons.Outlined.CleaningServices,
-                            title = "Duplicate & Blurry Cleaner",
-                            subtitle = "Review flagged shots safely before Trash",
-                            badgeText = if (cleanerFlaggedCount > 0) "$cleanerFlaggedCount flagged" else "Open",
-                            onClick = onOpenCleaner,
-                        )
-
-                        SettingsNavRow(
-                            icon = Icons.Outlined.Cloud,
-                            title = "Sketch-to-Image Cloud (BYOK)",
-                            subtitle = "Optional HTTPS API; works offline by default",
-                            badgeText = if (settings.hasSketchCloudConfigured) "Active" else "Local only",
-                            onClick = { showByokDialog = true },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Storage & Cache
-        item {
-            val cacheUsageFraction = remember(cacheSizeLabel, settings.cacheLimitGb) {
-                computeCacheFraction(cacheSizeLabel, settings.cacheLimitGb)
-            }
-            SettingsSectionCard(
-                icon = Icons.Outlined.Storage,
-                title = "Storage & Cache",
-                subtitle = "Keep scrolling fast and memory bounded",
-            ) {
-                // Trash retention selector (7 / 15 / 30 days)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Column {
-                            Text("Trash retention", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                            Text("Auto-clear Gallary Trash after expiry", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                        RowIcon(Icons.Outlined.DeleteOutline)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Trash retention", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                            Text("Auto-expire Recycle Bin items", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant, maxLines = 1)
                         }
-                        Text(
-                            text = "${settings.trashRetentionDays} days",
-                            style = MonoSmTextStyle,
-                            color = AmoledPalette.Primary,
-                        )
+                        Text("${settings.trashRetentionDays}d", style = MonoSmTextStyle, color = AmoledPalette.Primary)
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(7, 15, 30).forEach { days ->
-                            ChoicePill(
+                            MiniChoiceChip(
                                 label = "$days days",
                                 selected = settings.trashRetentionDays == days,
                                 onClick = { onTrashRetentionDaysChange(days) },
@@ -736,23 +516,37 @@ fun SettingsScreen(
                         }
                     }
                 }
+                GroupDivider()
 
-                SettingsDivider()
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Cache limit + sleek bar + clear action
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Column {
-                            Text("Cache limit", style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-                            Text("Used: $cacheSizeLabel", style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
+                        RowIcon(Icons.Outlined.Storage)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Thumbnail cache", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                            Text(
+                                "$cacheSizeLabel of ${String.format(Locale.US, "%.1f GB", settings.cacheLimitGb)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmoledPalette.OnSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
                         Text(
-                            text = String.format(Locale.US, "%.1f GB max", settings.cacheLimitGb),
-                            style = MonoSmTextStyle,
+                            text = "Clear",
+                            style = MaterialTheme.typography.labelMedium,
                             color = AmoledPalette.Primary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(AmoledPalette.PrimaryContainer.copy(alpha = 0.7f))
+                                .clickable(onClick = onClearCache)
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
                         )
                     }
 
@@ -760,51 +554,220 @@ fun SettingsScreen(
                         progress = { cacheUsageFraction },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(7.dp)
+                            .padding(start = 36.dp)
+                            .height(5.dp)
                             .clip(CircleShape),
                         color = if (cacheUsageFraction > 0.85f) AmoledPalette.Error else AmoledPalette.Primary,
                         trackColor = AmoledPalette.SurfaceContainerHighest,
                         strokeCap = StrokeCap.Round,
                     )
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(0.5f, 1.0f, 2.0f, 4.0f).forEach { limit ->
-                        ChoicePill(
-                            label = String.format(Locale.US, "%.1f GB", limit),
-                            selected = settings.cacheLimitGb == limit,
-                            onClick = { onCacheLimitChange(limit) },
-                            modifier = Modifier.weight(1f),
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(0.5f, 1.0f, 2.0f, 4.0f).forEach { limit ->
+                            MiniChoiceChip(
+                                label = String.format(Locale.US, "%.1fG", limit),
+                                selected = settings.cacheLimitGb == limit,
+                                onClick = { onCacheLimitChange(limit) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
+            }
+        }
 
+        // 4. On-Device AI (Collapsible sleek group)
+        item {
+            val chevronRot by animateFloatAsState(if (aiExpanded) 180f else 0f, label = "ai_chevron")
+            SettingsGroup(
+                title = "On-Device AI",
+                trailingLabel = if (aiBusy) "ACTIVE" else "LOCAL",
+                accentTrailing = aiBusy,
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(CircleShape)
-                        .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
-                        .background(AmoledPalette.SurfaceContainerLow)
-                        .clickable(onClick = onClearCache)
-                        .padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
+                        .clickable { aiExpanded = !aiExpanded }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    RowIcon(Icons.Outlined.AutoAwesome, tint = AmoledPalette.Primary)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("AI Engines", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                        Text(
+                            if (aiBusy) "Indexing in background..." else "$faceClusterCount people · $ocrIndexedCount OCR",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmoledPalette.OnSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
+                        imageVector = Icons.Outlined.ExpandMore,
                         contentDescription = null,
-                        tint = AmoledPalette.Primary,
-                        modifier = Modifier.size(16.dp),
+                        tint = AmoledPalette.OnSurfaceVariant,
+                        modifier = Modifier.size(20.dp).rotate(chevronRot),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Clear Thumbnail & Share Cache",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AmoledPalette.Primary,
-                    )
+                }
+
+                AnimatedVisibility(
+                    visible = aiExpanded,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column {
+                        GroupDivider()
+
+                        // People & Faces
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                RowIcon(Icons.Outlined.Face)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-group Faces", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                                    Text(
+                                        if (faceScanProgress.isRunning) faceScanProgress.engineLabel else "$faceClusterCount clusters on device",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmoledPalette.OnSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                                CompactSwitch(
+                                    checked = settings.autoGroupFacesAndHdP2,
+                                    onCheckedChange = onAutoGroupFacesP2Change,
+                                )
+                            }
+                            if (faceScanProgress.isRunning) {
+                                CompactProgressRow(
+                                    processed = faceScanProgress.processedCount,
+                                    total = faceScanProgress.totalCount,
+                                    modifier = Modifier.padding(start = 36.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PrimaryMiniButton(
+                                    label = if (faceScanProgress.isRunning) "Scanning..." else "Scan",
+                                    enabled = !faceScanProgress.isRunning,
+                                    onClick = onScanFacesNow,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SubtleMiniButton("Re-index", enabled = !faceScanProgress.isRunning, onClick = onReIndexFacesNow)
+                                SubtleMiniButton("Reset", enabled = !faceScanProgress.isRunning, onClick = onClearFaceIndex)
+                            }
+                        }
+
+                        GroupDivider()
+
+                        // Smart Search / OCR
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                RowIcon(Icons.Outlined.DocumentScanner)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Smart Search / OCR", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                                    Text(
+                                        if (ocrProgress.isRunning) "Reading text from photos..." else "$ocrIndexedCount photos indexed",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmoledPalette.OnSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            if (ocrProgress.isRunning) {
+                                CompactProgressRow(
+                                    processed = ocrProgress.processedCount,
+                                    total = ocrProgress.totalCount,
+                                    modifier = Modifier.padding(start = 36.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 36.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PrimaryMiniButton(
+                                    label = if (ocrProgress.isRunning) "Indexing..." else "Index OCR",
+                                    enabled = !ocrProgress.isRunning,
+                                    onClick = onScanOcrNow,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (ocrProgress.isRunning) {
+                                    SubtleMiniButton("Cancel", enabled = true, onClick = onCancelOcrScan)
+                                } else {
+                                    SubtleMiniButton("Clear", enabled = true, onClick = onClearOcrIndex)
+                                }
+                            }
+                        }
+
+                        GroupDivider()
+
+                        NavRow(
+                            icon = Icons.Outlined.CleaningServices,
+                            title = "Duplicate & Blurry Cleaner",
+                            subtitle = "Review flagged shots before Trash",
+                            trailing = if (cleanerFlaggedCount > 0) "$cleanerFlaggedCount" else "Open",
+                            onClick = onOpenCleaner,
+                        )
+
+                        GroupDivider()
+
+                        NavRow(
+                            icon = Icons.Outlined.Cloud,
+                            title = "Sketch-to-Image Cloud",
+                            subtitle = "Optional BYOK API · local by default",
+                            trailing = if (settings.hasSketchCloudConfigured) "BYOK" else "Local",
+                            onClick = { showByokDialog = true },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. About
+        item {
+            SettingsGroup(title = "About") {
+                NavRow(
+                    icon = Icons.Outlined.Info,
+                    title = "Gallary",
+                    subtitle = "com.amoled.gallery · AMOLED Studio",
+                    trailing = versionLabel,
+                    showChevron = false,
+                    onClick = {},
+                )
+                GroupDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    RowIcon(Icons.Outlined.PrivacyTip, tint = AmoledPalette.Primary)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Local-first privacy", style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface)
+                        Text(
+                            "Photos, faces, and OCR stay on your device",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmoledPalette.OnSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -825,19 +788,19 @@ fun SettingsScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(40.dp)
                                 .clip(CircleShape)
                                 .background(parsedColor ?: AmoledPalette.SurfaceContainerHighest)
-                                .border(2.dp, AmoledPalette.Outline, CircleShape),
+                                .border(1.5.dp, AmoledPalette.Outline, CircleShape),
                         )
                         Column {
                             Text(
-                                text = if (parsedColor != null) "Live preview" else "Enter valid #RRGGBB",
+                                text = if (parsedColor != null) "Preview" else "Enter valid #RRGGBB",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (parsedColor != null) AmoledPalette.OnSurface else AmoledPalette.Error,
                             )
                             Text(
-                                text = "Applied immediately across Gallary",
+                                text = "Applies immediately across Gallary",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AmoledPalette.OnSurfaceVariant,
                             )
@@ -889,7 +852,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Leave blank to stay 100% on-device. Keys are stored only locally on your phone.",
+                        "Optional HTTPS endpoint. Leave empty to stay 100% offline on-device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AmoledPalette.OnSurfaceVariant,
                     )
@@ -926,71 +889,154 @@ fun SettingsScreen(
                         showByokDialog = false
                         onSaveSketchCloudConfig("", "")
                     },
-                ) { Text("Use Local Only", color = AmoledPalette.OnSurfaceVariant) }
+                ) { Text("Local Only", color = AmoledPalette.OnSurfaceVariant) }
             },
         )
     }
 }
 
 @Composable
-private fun SettingsSectionCard(
+private fun SettingsGroup(
+    title: String,
+    trailingLabel: String? = null,
+    accentTrailing: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title.uppercase(Locale.US),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    letterSpacing = 1.1.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = AmoledPalette.OnSurfaceVariant,
+            )
+            if (trailingLabel != null) {
+                Text(
+                    text = trailingLabel,
+                    style = MonoSmTextStyle,
+                    color = if (accentTrailing) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
+                )
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(AmoledPalette.SurfaceContainerLow)
+                .border(0.5.dp, AmoledPalette.OutlineVariant.copy(alpha = 0.55f), RoundedCornerShape(20.dp)),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun GroupDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 52.dp, end = 16.dp),
+        thickness = 0.5.dp,
+        color = AmoledPalette.OutlineVariant.copy(alpha = 0.45f),
+    )
+}
+
+@Composable
+private fun RowIcon(
+    icon: ImageVector,
+    tint: Color = AmoledPalette.OnSurfaceVariant,
+) {
+    Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = tint,
+        modifier = Modifier.size(22.dp),
+    )
+}
+
+@Composable
+private fun SwitchRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
-    content: @Composable ColumnScope.() -> Unit,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
 ) {
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(AmoledRadius.Md))
-            .background(AmoledPalette.SurfaceContainer)
-            .border(1.dp, AmoledPalette.OutlineVariant, RoundedCornerShape(AmoledRadius.Md))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            IconBadge(icon, accent = true)
-            Column {
-                Text(title, style = MaterialTheme.typography.titleMedium, color = AmoledPalette.OnSurface)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
-            }
+        RowIcon(icon)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        SettingsDivider()
-        content()
+        CompactSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
 @Composable
-private fun IconBadge(
-    icon: ImageVector,
-    accent: Boolean = false,
+private fun CompactSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
 ) {
-    Box(
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        colors = SwitchDefaults.colors(
+            checkedThumbColor = AmoledPalette.OnPrimary,
+            checkedTrackColor = AmoledPalette.Primary,
+            uncheckedThumbColor = AmoledPalette.Outline,
+            uncheckedTrackColor = AmoledPalette.SurfaceContainerHigh,
+            uncheckedBorderColor = AmoledPalette.OutlineVariant,
+        ),
+    )
+}
+
+@Composable
+private fun NavRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    trailing: String,
+    showChevron: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
         modifier = Modifier
-            .size(34.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (accent) AmoledPalette.PrimaryContainer else AmoledPalette.SurfaceContainerHigh),
-        contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .clickable(enabled = showChevron, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (accent) AmoledPalette.Primary else AmoledPalette.OnSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
+        RowIcon(icon)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = AmoledPalette.OnSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(text = trailing, style = MonoSmTextStyle, color = AmoledPalette.Primary)
+        if (showChevron) {
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = AmoledPalette.OnSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
 @Composable
-private fun SettingsDivider() {
-    HorizontalDivider(color = AmoledPalette.OutlineVariant.copy(alpha = 0.7f), thickness = 1.dp)
-}
-
-@Composable
-private fun AccentSwatchButton(
+private fun AccentSwatch(
     color: Color,
     selected: Boolean,
     contentDescription: String,
@@ -998,12 +1044,12 @@ private fun AccentSwatchButton(
 ) {
     Box(
         modifier = Modifier
-            .size(38.dp)
+            .size(34.dp)
             .clip(CircleShape)
             .background(color)
             .border(
-                width = if (selected) 2.5.dp else 1.dp,
-                color = if (selected) AmoledPalette.OnSurface else Color.White.copy(alpha = 0.16f),
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) AmoledPalette.OnSurface else Color.White.copy(alpha = 0.14f),
                 shape = CircleShape,
             )
             .clickable(onClick = onClick),
@@ -1014,102 +1060,71 @@ private fun AccentSwatchButton(
                 imageVector = Icons.Outlined.Check,
                 contentDescription = contentDescription,
                 tint = if (color.luminance() > 0.36f) Color(0xFF0A0D0E) else Color.White,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
             )
         }
     }
 }
 
 @Composable
-private fun ScanProgressBar(
+private fun MiniChoiceChip(
     label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun CompactProgressRow(
     processed: Int,
     total: Int,
+    modifier: Modifier = Modifier,
 ) {
     val safeTotal = total.coerceAtLeast(1)
     val fraction = (processed.toFloat() / safeTotal.toFloat()).coerceIn(0f, 1f)
-    val percent = (fraction * 100f).toInt()
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(AmoledRadius.Sm))
-            .background(AmoledPalette.SurfaceContainerLow)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "$label · $processed / $total",
-                style = MaterialTheme.typography.bodySmall,
-                color = AmoledPalette.OnSurface,
-            )
-            Text(
-                text = "$percent%",
-                style = MonoSmTextStyle,
-                color = AmoledPalette.Primary,
-            )
-        }
         LinearProgressIndicator(
             progress = { if (total <= 0) 0f else fraction },
             modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
+                .weight(1f)
+                .height(4.dp)
                 .clip(CircleShape),
             color = AmoledPalette.Primary,
             trackColor = AmoledPalette.SurfaceContainerHighest,
             strokeCap = StrokeCap.Round,
         )
-    }
-}
-
-@Composable
-private fun SettingsNavRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    badgeText: String,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(AmoledRadius.Sm))
-            .background(AmoledPalette.SurfaceContainerHigh)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = AmoledPalette.Primary,
-            modifier = Modifier.size(18.dp),
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
-        }
         Text(
-            text = badgeText,
+            text = "$processed/$total",
             style = MonoSmTextStyle,
             color = AmoledPalette.Primary,
         )
-        Icon(
-            imageVector = Icons.Outlined.ChevronRight,
-            contentDescription = null,
-            tint = AmoledPalette.OnSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
     }
 }
 
 @Composable
-private fun ActionPill(
+private fun PrimaryMiniButton(
     label: String,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -1119,13 +1134,8 @@ private fun ActionPill(
         modifier = modifier
             .clip(CircleShape)
             .background(if (enabled) AmoledPalette.PrimaryContainer else AmoledPalette.SurfaceContainerHigh)
-            .border(
-                width = 1.dp,
-                color = if (enabled) AmoledPalette.Primary.copy(alpha = 0.4f) else AmoledPalette.OutlineVariant,
-                shape = CircleShape,
-            )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 8.dp),
+            .padding(vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -1137,83 +1147,23 @@ private fun ActionPill(
 }
 
 @Composable
-private fun SecondaryPill(
+private fun SubtleMiniButton(
     label: String,
-    enabled: Boolean = true,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .clip(CircleShape)
-            .border(1.dp, AmoledPalette.OutlineVariant, CircleShape)
+            .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = if (enabled) 1f else 0.5f))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = if (enabled) AmoledPalette.OnSurfaceVariant else AmoledPalette.Outline,
-        )
-    }
-}
-
-@Composable
-private fun ToggleSettingRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconBadge(icon)
-        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, color = AmoledPalette.OnSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AmoledPalette.OnSurfaceVariant)
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = AmoledPalette.OnPrimary,
-                checkedTrackColor = AmoledPalette.Primary,
-                uncheckedThumbColor = AmoledPalette.Outline,
-                uncheckedTrackColor = AmoledPalette.SurfaceContainerHigh,
-            ),
-        )
-    }
-}
-
-@Composable
-private fun ChoicePill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
-            .border(
-                width = 1.dp,
-                color = if (selected) AmoledPalette.Primary else AmoledPalette.OutlineVariant,
-                shape = CircleShape,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MonoSmTextStyle,
-            color = if (selected) AmoledPalette.OnPrimary else AmoledPalette.OnSurfaceVariant,
-            maxLines = 1,
         )
     }
 }

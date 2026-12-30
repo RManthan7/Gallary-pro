@@ -118,6 +118,23 @@ private fun GalleryRoot(
         }
     }
 
+    var pendingTrashDeleteUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingTrashAlreadyGoneUris by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val deletePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        val pending = pendingTrashDeleteUris
+        val alreadyGone = pendingTrashAlreadyGoneUris
+        pendingTrashDeleteUris = emptyList()
+        pendingTrashAlreadyGoneUris = emptyList()
+        if (res.resultCode == Activity.RESULT_OK) {
+            vm.completePendingEmptyTrash(deletedUris = pending, alreadyGoneUris = alreadyGone)
+        } else {
+            vm.emitMessage("Empty Recycle Bin cancelled")
+        }
+    }
+
     fun handleBackAction() {
         when {
             showBatchRenameDialog -> showBatchRenameDialog = false
@@ -370,7 +387,13 @@ private fun GalleryRoot(
                         onLongPressItem = vm::onTileLongPressed,
                         onMoveItemFromPerson = vm::moveItemBetweenPeople,
                         onRestoreAll = { vm.restoreFromTrash(detailItems.map { it.uriString }) },
-                        onEmptyTrash = vm::emptyTrash,
+                        onEmptyTrash = {
+                            vm.emptyTrash { sender, pending, alreadyGone ->
+                                pendingTrashDeleteUris = pending
+                                pendingTrashAlreadyGoneUris = alreadyGone
+                                deletePermissionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                            }
+                        },
                     )
                 }
 
@@ -405,6 +428,9 @@ private fun GalleryRoot(
                         when (state.activeTab) {
                             StartupTab.PHOTOS -> PhotosScreen(
                                 state = state,
+                                initialScrollIndex = vm.photosScrollIndex,
+                                initialScrollOffset = vm.photosScrollOffset,
+                                onSaveScrollPosition = vm::savePhotosScrollPosition,
                                 onSelectFilter = vm::setFilter,
                                 onRequestPermission = { permissionLauncher.launch(requiredPermissions) },
                                 onTapItem = { item -> vm.onTileTapped(item, state.filteredPhotos) },

@@ -187,6 +187,7 @@ fun EditorScreen(
     var sketchPrompt by remember(item.uriString) { mutableStateOf("") }
     var sketchResult by remember { mutableStateOf<SketchRenderResult?>(null) }
     val isCloudSketchReady = sketchCloudEndpoint.isNotBlank() && sketchCloudApiKey.isNotBlank()
+    var preferCloudSketch by remember(item.uriString, isCloudSketchReady) { mutableStateOf(isCloudSketchReady) }
 
     var isSaving by remember { mutableStateOf(false) }
     var isProcessingAi by remember { mutableStateOf(false) }
@@ -241,7 +242,8 @@ fun EditorScreen(
         if (item.isVideo || isProcessingAi) return
         scope.launch {
             isProcessingAi = true
-            processingLabel = if (isCloudSketchReady) "Rendering via Cloud BYOK..." else "Stylizing (${sketchStyle.label})..."
+            val useCloudNow = preferCloudSketch && isCloudSketchReady
+            processingLabel = if (useCloudNow) "Rendering via Cloud BYOK..." else "Stylizing (${sketchStyle.label})..."
             try {
                 sketchResult = SketchToImageEngine.render(
                     context = context,
@@ -252,6 +254,10 @@ fun EditorScreen(
                     promptText = sketchPrompt,
                     cloudEndpoint = sketchCloudEndpoint,
                     cloudApiKey = sketchCloudApiKey,
+                    rotationDegrees = state.rotationDegrees,
+                    flipHorizontal = state.flipHorizontal,
+                    flipVertical = state.flipVertical,
+                    preferCloud = preferCloudSketch,
                 )
             } catch (e: Exception) {
                 onNotify("Sketch render failed: ${e.message ?: "Error"}")
@@ -901,6 +907,11 @@ fun EditorScreen(
                         sketchStyle = sketchStyle,
                         sketchPrompt = sketchPrompt,
                         isCloudConfigured = isCloudSketchReady,
+                        preferCloud = preferCloudSketch,
+                        onTogglePreferCloud = {
+                            if (isCloudSketchReady) preferCloudSketch = !preferCloudSketch
+                            else onNotify("Configure BYOK API in Settings → On-Device AI to use cloud")
+                        },
                         onSelectSketchStyle = { sketchStyle = it },
                         onSketchPromptChange = { sketchPrompt = it },
                         onRenderSketch = ::triggerSketchRender,
@@ -1490,6 +1501,8 @@ private fun CompactDrawDock(
     sketchStyle: SketchStyle,
     sketchPrompt: String,
     isCloudConfigured: Boolean,
+    preferCloud: Boolean,
+    onTogglePreferCloud: () -> Unit,
     onSelectSketchStyle: (SketchStyle) -> Unit,
     onSketchPromptChange: (String) -> Unit,
     onRenderSketch: () -> Unit,
@@ -1500,7 +1513,7 @@ private fun CompactDrawDock(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 BrushStyle.entries.forEach { style ->
                     val selected = state.brushStyle == style
                     Text(
@@ -1512,6 +1525,14 @@ private fun CompactDrawDock(
                             .background(if (selected) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
                             .clickable { onUpdate(state.copy(brushStyle = style)) }
                             .padding(horizontal = 9.dp, vertical = 4.dp),
+                    )
+                }
+                if (state.strokes.isNotEmpty()) {
+                    Text(
+                        text = "${state.strokes.size}",
+                        style = MonoSmTextStyle,
+                        color = AmoledPalette.Primary,
+                        modifier = Modifier.padding(start = 2.dp),
                     )
                 }
             }
@@ -1547,7 +1568,18 @@ private fun CompactDrawDock(
                 modifier = Modifier.weight(1f).height(28.dp),
             )
         }
-        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = if (isCloudConfigured && preferCloud) "BYOK" else "Local",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isCloudConfigured && preferCloud) AmoledPalette.OnPrimary else AmoledPalette.Primary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (isCloudConfigured && preferCloud) AmoledPalette.Primary else AmoledPalette.SurfaceContainerHigh)
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), CircleShape)
+                    .clickable(onClick = onTogglePreferCloud)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+            )
             SketchStyle.entries.forEach { style ->
                 val selected = sketchStyle == style
                 Text(
@@ -1576,9 +1608,13 @@ private fun CompactDrawDock(
                     .clip(CircleShape)
                     .background(AmoledPalette.Primary)
                     .clickable(onClick = onRenderSketch)
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                    .padding(horizontal = 13.dp, vertical = 9.dp),
             ) {
-                Text(if (isCloudConfigured) "BYOK" else "Render", style = MaterialTheme.typography.labelMedium, color = AmoledPalette.OnPrimary)
+                Text(
+                    text = if (isCloudConfigured && preferCloud) "Cloud" else "Render",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AmoledPalette.OnPrimary,
+                )
             }
         }
     }

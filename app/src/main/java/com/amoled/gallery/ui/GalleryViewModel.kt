@@ -163,6 +163,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private var deltaRefreshJob: Job? = null
     private var mediaObserverRegistered = false
 
+    // Stored outside uiState so scrolling never triggers app-wide recomposition
+    var photosScrollIndex: Int = 0
+        private set
+    var photosScrollOffset: Int = 0
+        private set
+
+    fun savePhotosScrollPosition(index: Int, offset: Int) {
+        photosScrollIndex = index.coerceAtLeast(0)
+        photosScrollOffset = offset.coerceAtLeast(0)
+    }
+
     private val mediaContentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
             scheduleDeltaRefresh()
@@ -489,10 +500,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSmartCollection(type: SmartCollectionType) {
+        val days = settings.value.trashRetentionDays
         pushDestination(
             GalleryDestination.CollectionDetail(
                 title = type.title,
-                subtitle = if (type == SmartCollectionType.TRASH) "Auto-clears after 30 days" else "Smart Collection",
+                subtitle = if (type == SmartCollectionType.TRASH) "Auto-clears after $days days" else "Smart Collection",
                 smartType = type,
             )
         )
@@ -716,10 +728,71 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun emptyTrash() {
+    fun emptyTrash(
+        onNeedsPermission: (android.content.IntentSender, List<String>, List<String>) -> Unit = { _, _, _ -> },
+    ) {
         viewModelScope.launch {
-            settingsRepo.clearTrashEntries()
-            emitMessage("Gallary Trash cleared")
+            val currentSettings = settings.value
+            val trashedUris = (currentSettings.galleryTrashEntries.keys +
+                _allMedia.value.filter { it.isSystemTrashed }.map { it.uriString }).distinct()
+            if (trashedUris.isEmpty()) {
+                settingsRepo.clearTrashEntries()
+                emitMessage("Recycle Bin is already empty")
+                return@launch
+            }
+            when (val outcome = com.amoled.gallery.util.MediaTrashHelper.permanentlyDelete(app, trashedUris)) {
+                is com.amoled.gallery.util.TrashDeleteOutcome.NeedsPermission -> {
+                    if (outcome.alreadyGoneUris.isNotEmpty()) {
+                        val goneSet = outcome.alreadyGoneUris.toSet()
+                        _allMedia.value = _allMedia.value.filterNot { goneSet.contains(it.uriString) }
+                        settingsRepo.restoreItemsFromTrash(outcome.alreadyGoneUris)
+                        qualityScanner?.pruneTrashedUris(goneSet)
+                    }
+                    onNeedsPermission(outcome.intentSender, outcome.pendingUris, outcome.alreadyGoneUris)
+                }
+                is com.amoled.gallery.util.TrashDeleteOutcome.Deleted -> {
+                    val removed = (outcome.deletedUris + outcome.alreadyGoneUris).toSet()
+                    if (removed.isNotEmpty()) {
+                        _allMedia.value = _allMedia.value.filterNot { removed.contains(it.uriString) }
+                        qualityScanner?.pruneTrashedUris(removed)
+                        if (outcome.failedUris.isEmpty()) {
+                            settingsRepo.clearTrashEntries()
+                        } else {
+                            settingsRepo.restoreItemsFromTrash(removed)
+                        }
+                        refreshMediaDelta()
+                    }
+                    emitMessage(
+                        com.amoled.gallery.util.MediaTrashHelper.computeTrashRemovalMessage(
+                            deletedCount = outcome.deletedUris.size,
+                            alreadyGoneCount = outcome.alreadyGoneUris.size,
+                            failedCount = outcome.failedUris.size,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun completePendingEmptyTrash(deletedUris: List<String>, alreadyGoneUris: List<String>) {
+        viewModelScope.launch {
+            val removedSet = (deletedUris + alreadyGoneUris).toSet()
+            if (removedSet.isNotEmpty()) {
+                _allMedia.value = _allMedia.value.filterNot { removedSet.contains(it.uriString) }
+                settingsRepo.restoreItemsFromTrash(removedSet)
+                qualityScanner?.pruneTrashedUris(removedSet)
+            }
+            if (settings.value.galleryTrashEntries.isEmpty()) {
+                settingsRepo.clearTrashEntries()
+            }
+            refreshMediaDelta()
+            emitMessage(
+                com.amoled.gallery.util.MediaTrashHelper.computeTrashRemovalMessage(
+                    deletedCount = deletedUris.size,
+                    alreadyGoneCount = alreadyGoneUris.size,
+                    failedCount = 0,
+                )
+            )
         }
     }
 

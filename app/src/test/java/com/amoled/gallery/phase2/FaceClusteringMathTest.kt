@@ -24,4 +24,20 @@ class FaceClusteringMathTest {
         val norm = FaceClusteringMath.cosineSimilarity(avg, avg)
         assertTrue(norm in 0.99f..1.01f)
     }
+
+    @Test
+    fun consolidateClusters_mergesModeratePoseVariation() {
+        val a = FaceClusteringMath.normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // cos ~0.65 (would previously split under 0.74 threshold)
+        val b = FaceClusteringMath.normalize(floatArrayOf(0.65f, 0.76f, 0f, 0f))
+        val c = FaceClusteringMath.normalize(floatArrayOf(0f, 0f, 1f, 0f))
+        val merged = FaceClusteringMath.consolidateClusters(
+            listOf(
+                FaceCluster("1", "Person 1", null, emptyList(), null, a),
+                FaceCluster("2", "Person 2", null, emptyList(), null, b),
+                FaceCluster("3", "Person 3", null, emptyList(), null, c),
+            )
+        )
+        assertEquals(2, merged.size)
+    }
 }

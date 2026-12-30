@@ -41,8 +41,8 @@ import kotlin.math.sqrt
  * Calibrated to avoid splitting the same person into 4-5 separate clusters across pose/lighting changes.
  */
 object FaceClusteringMath {
-    const val SIMILARITY_THRESHOLD = 0.72f
-    const val CONSOLIDATION_THRESHOLD = 0.74f
+    const val SIMILARITY_THRESHOLD = 0.64f
+    const val CONSOLIDATION_THRESHOLD = 0.62f
 
     fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
         if (a.isEmpty() || b.isEmpty() || a.size != b.size) return 0f
@@ -153,8 +153,8 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
 
     private val mutex = Mutex()
     private val clustersDir = File(context.filesDir, "face_crops").apply { mkdirs() }
-    private val indexFile = File(context.filesDir, "face_clusters.dat")
-    private val scannedFile = File(context.filesDir, "face_scanned_uris.dat")
+    private val indexFile = File(context.filesDir, "face_clusters_v2.dat")
+    private val scannedFile = File(context.filesDir, "face_scanned_uris_v2.dat")
 
     private val _clusters = MutableStateFlow<List<FaceCluster>>(emptyList())
     private val _progress = MutableStateFlow(FaceScanProgress(0, 0, isRunning = false))
@@ -229,9 +229,9 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                                 FaceClusteringMath.similarityWithMirror(c.sampleVector, descriptor, flippedDescriptor)
                             } ?: 0f
 
-                            // Slightly relax threshold for steep profile turns (yaw > 22 deg)
+                            // Relax threshold slightly for profile turns (yaw > 18 deg)
                             val effectiveThreshold = (FaceClusteringMath.SIMILARITY_THRESHOLD - sample.yawPenalty)
-                                .coerceAtLeast(0.64f)
+                                .coerceAtLeast(0.56f)
 
                             if (bestIdx != null && bestScore >= effectiveThreshold) {
                                 val existing = workingClusters[bestIdx]
@@ -272,8 +272,15 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                     scannedUris.add(uri.toString())
 
                     if ((index + 1) % 3 == 0 || index == pending.lastIndex) {
-                        val sorted = workingClusters.sortedByDescending { it.itemUris.size }
-                        _clusters.value = sorted
+                        val mergedSnapshot = if ((index + 1) % 15 == 0 || index == pending.lastIndex) {
+                            FaceClusteringMath.consolidateClusters(workingClusters).also { consolidated ->
+                                workingClusters.clear()
+                                workingClusters.addAll(consolidated)
+                            }
+                        } else {
+                            workingClusters.sortedByDescending { it.itemUris.size }
+                        }
+                        _clusters.value = mergedSnapshot
                         _progress.value = FaceScanProgress(
                             processedCount = index + 1,
                             totalCount = pending.size,
@@ -444,7 +451,12 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
             abs(mouthMidY - nose.y)
         } else h * 0.16f
 
-        val yawPenalty = if (abs(face.headEulerAngleY) > 22f) 0.06f else 0f
+        val absYaw = abs(face.headEulerAngleY)
+        val yawPenalty = when {
+            absYaw > 28f -> 0.08f
+            absYaw > 16f -> 0.04f
+            else -> 0f
+        }
         val ratios = floatArrayOf(
             eyeDist / w,
             eyeDist / h,
@@ -529,20 +541,20 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
     }
 
     /**
-     * Illumination & background robust embedding:
-     * 1. Tight center 74% crop removes hair/background/collar drift.
-     * 2. Histogram-equalized 24x24 grayscale -> 4-quadrant LBP-style texture histogram (32 dims).
-     * 3. Illumination-normalized 6x6 YCbCr Cb/Cr chroma + equalized luma (108 dims).
-     * 4. Pose-stable geometric facial landmark ratios (6 dims, weighted higher).
+     * Illumination, pose & shift robust face embedding:
+     * 1. Tight center 66% inner crop strips rotated corners, hair, collar & background drift.
+     * 2. Histogram-equalized 24x24 grayscale -> circularly smoothed 4-quadrant orientation histogram (32 dims).
+     * 3. Illumination-normalized 4x4 YCbCr chroma + equalized luma (48 dims, shift-tolerant).
+     * 4. Pose-stable geometric facial landmark ratios (6 dims, highest weight for identity consistency).
      */
     private fun computeFaceEmbedding(crop: Bitmap, geomRatios: FloatArray): FloatArray {
-        val iw = (crop.width * 0.74f).toInt().coerceAtLeast(16)
-        val ih = (crop.height * 0.74f).toInt().coerceAtLeast(16)
+        val iw = (crop.width * 0.66f).toInt().coerceAtLeast(16)
+        val ih = (crop.height * 0.66f).toInt().coerceAtLeast(16)
         val ix = ((crop.width - iw) / 2).coerceAtLeast(0)
         val iy = ((crop.height - ih) / 2).coerceAtLeast(0)
         val inner = Bitmap.createBitmap(crop, ix, iy, iw, ih)
 
-        // Part A: 24x24 equalized grayscale -> 4-quadrant compact texture histogram
+        // Part A: 24x24 equalized grayscale -> 4-quadrant circularly smoothed orientation histogram
         val texThumb = Bitmap.createScaledBitmap(inner, 24, 24, true)
         val lum24 = IntArray(24 * 24)
         val hist = IntArray(256)
@@ -560,7 +572,7 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
         for (i in 0 until 256) { acc += hist[i]; cdf[i] = acc }
         val eqLum24 = IntArray(lum24.size) { ((cdf[lum24[it]] * 255f) / (24 * 24)).toInt().coerceIn(0, 255) }
 
-        val lbpVec = FloatArray(32) // 4 quadrants x 8 gradient-orientation bins
+        val rawLbp = FloatArray(32) // 4 quadrants x 8 orientation bins
         for (y in 1 until 23) {
             for (x in 1 until 23) {
                 val idx = y * 24 + x
@@ -570,19 +582,30 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 val angle = (atan2(gy.toDouble(), gx.toDouble()) + Math.PI) / (2.0 * Math.PI)
                 val bin = (angle * 8.0).toInt().coerceIn(0, 7)
                 val quad = (if (y >= 12) 2 else 0) + (if (x >= 12) 1 else 0)
-                lbpVec[quad * 8 + bin] += mag
+                rawLbp[quad * 8 + bin] += mag
+            }
+        }
+        // Circular [0.2, 0.6, 0.2] smoothing so slight head tilt doesn't drop cosine similarity
+        val lbpVec = FloatArray(32)
+        for (quad in 0 until 4) {
+            val base = quad * 8
+            for (b in 0 until 8) {
+                val prev = rawLbp[base + (b + 7) % 8]
+                val curr = rawLbp[base + b]
+                val next = rawLbp[base + (b + 1) % 8]
+                lbpVec[base + b] = prev * 0.2f + curr * 0.6f + next * 0.2f
             }
         }
         val normLbp = FaceClusteringMath.normalize(lbpVec)
 
-        // Part B: Tight 6x6 normalized Y + Cb/Cr chroma (robust to brightness shift)
-        val colThumb = Bitmap.createScaledBitmap(inner, 6, 6, true)
+        // Part B: Shift-tolerant 4x4 normalized Y + Cb/Cr chroma
+        val colThumb = Bitmap.createScaledBitmap(inner, 4, 4, true)
         if (inner !== crop) inner.recycle()
-        val appVec = FloatArray(6 * 6 * 3)
+        val appVec = FloatArray(4 * 4 * 3)
         var sumY = 0f; var sumCb = 0f; var sumCr = 0f
-        val yArr = FloatArray(36); val cbArr = FloatArray(36); val crArr = FloatArray(36)
-        for (y in 0 until 6) {
-            for (x in 0 until 6) {
+        val yArr = FloatArray(16); val cbArr = FloatArray(16); val crArr = FloatArray(16)
+        for (y in 0 until 4) {
+            for (x in 0 until 4) {
                 val px = colThumb.getPixel(x, y)
                 val r = Color.red(px) / 255f
                 val g = Color.green(px) / 255f
@@ -590,27 +613,27 @@ class MlKitFaceGroupingEngine(private val context: Context) : FaceGroupingEngine
                 val lum = 0.299f * r + 0.587f * g + 0.114f * b
                 val cb = (b - lum) * 0.564f
                 val cr = (r - lum) * 0.713f
-                val k = y * 6 + x
+                val k = y * 4 + x
                 yArr[k] = lum; cbArr[k] = cb; crArr[k] = cr
                 sumY += lum; sumCb += cb; sumCr += cr
             }
         }
         colThumb.recycle()
-        val mY = sumY / 36f; val mCb = sumCb / 36f; val mCr = sumCr / 36f
-        for (k in 0 until 36) {
-            appVec[k * 3] = (yArr[k] - mY) * 0.9f
-            appVec[k * 3 + 1] = (cbArr[k] - mCb) * 1.15f
-            appVec[k * 3 + 2] = (crArr[k] - mCr) * 1.15f
+        val mY = sumY / 16f; val mCb = sumCb / 16f; val mCr = sumCr / 16f
+        for (k in 0 until 16) {
+            appVec[k * 3] = (yArr[k] - mY) * 0.85f
+            appVec[k * 3 + 1] = (cbArr[k] - mCb) * 1.1f
+            appVec[k * 3 + 2] = (crArr[k] - mCr) * 1.1f
         }
         val normApp = FaceClusteringMath.normalize(appVec)
         val normGeom = FaceClusteringMath.normalize(geomRatios)
 
-        // Weighted fusion: texture 0.45 + normalized appearance 0.35 + facial geometry 0.20
+        // Weighted fusion: identity-stable geometry 0.75 + smoothed texture 0.55 + chroma 0.38
         val out = FloatArray(normLbp.size + normApp.size + normGeom.size)
         var pos = 0
-        for (v in normLbp) out[pos++] = v * 0.67f
-        for (v in normApp) out[pos++] = v * 0.59f
-        for (v in normGeom) out[pos++] = v * 0.45f
+        for (v in normLbp) out[pos++] = v * 0.55f
+        for (v in normApp) out[pos++] = v * 0.38f
+        for (v in normGeom) out[pos++] = v * 0.75f
         return FaceClusteringMath.normalize(out)
     }
 

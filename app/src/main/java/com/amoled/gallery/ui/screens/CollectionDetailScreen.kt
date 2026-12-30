@@ -63,6 +63,7 @@ fun CollectionDetailScreen(
     val isTrash = detail.smartType == SmartCollectionType.TRASH
     val faceClusterId = detail.faceClusterId
     var moveCandidate by remember { mutableStateOf<MediaItem?>(null) }
+    var showEmptyTrashConfirm by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -117,7 +118,7 @@ fun CollectionDetailScreen(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(AmoledPalette.ErrorContainer)
-                            .clickable(onClick = onEmptyTrash)
+                            .clickable { showEmptyTrashConfirm = true }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
                 }
@@ -223,6 +224,42 @@ fun CollectionDetailScreen(
             },
             confirmButton = {
                 TextButton(onClick = { moveCandidate = null }) {
+                    Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
+                }
+            },
+        )
+    }
+
+    if (showEmptyTrashConfirm) {
+        AlertDialog(
+            onDismissRequest = { showEmptyTrashConfirm = false },
+            containerColor = AmoledPalette.SurfaceContainer,
+            title = {
+                Text("Empty Recycle Bin?", color = AmoledPalette.OnSurface)
+            },
+            text = {
+                Text(
+                    text = "Permanently delete ${items.size} item(s) from your device? This removes the files from MediaStore and cannot be undone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmoledPalette.OnSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.Button(
+                    onClick = {
+                        showEmptyTrashConfirm = false
+                        onEmptyTrash()
+                    },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = AmoledPalette.Error,
+                        contentColor = AmoledPalette.OnError,
+                    ),
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyTrashConfirm = false }) {
                     Text("Cancel", color = AmoledPalette.OnSurfaceVariant)
                 }
             },

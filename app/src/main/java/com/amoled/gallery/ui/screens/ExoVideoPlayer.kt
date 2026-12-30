@@ -94,9 +94,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -222,7 +225,21 @@ fun ExoVideoPlayerPage(
         }
     }
 
-    val exoPlayer = remember(item.uriString) {
+    var useSoftwareFirst by remember(item.uriString) { mutableStateOf(false) }
+
+    val exoPlayer = remember(item.uriString, useSoftwareFirst) {
+        val codecSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
+            val infos = MediaCodecUtil.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+            if (useSoftwareFirst) {
+                infos.sortedByDescending { info ->
+                    val n = info.name.lowercase(Locale.US)
+                    n.startsWith("c2.android.") || n.startsWith("omx.google.") || info.softwareOnly
+                }
+            } else {
+                infos
+            }
+        }
+
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 ctx: Context,
@@ -238,12 +255,17 @@ fun ExoVideoPlayerPage(
         }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(codecSelector)
 
         // Enable wide container & seeking flags across MP4, MKV, WebM, MOV, AVI, FLV, MPEG-TS
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+            .setFragmentedMp4ExtractorFlags(
+                FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS or
+                    FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_TFDT_BOX
+            )
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
@@ -354,12 +376,19 @@ fun ExoVideoPlayerPage(
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                val isDecoderErr = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                if (isDecoderErr && !useSoftwareFirst) {
+                    useSoftwareFirst = true
+                    return
+                }
                 val hint = when {
-                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-                        "Unsupported OEM codec in this file. Open in PLAYit, VLC, or MX Player."
-                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
-                        "Container format not supported natively. Try an external player."
+                    isDecoderErr ->
+                        "Unsupported codec on this device (tried software fallback). Open in PLAYit, VLC, or MX Player."
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
+                        "Proprietary or unsupported container (e.g. PLAYit-locked). Open with an external player."
                     else -> error.localizedMessage ?: "Playback failed (${error.errorCodeName})"
                 }
                 playerError = hint
