@@ -208,8 +208,14 @@ private fun GalleryRoot(
         }
     }
 
+    val isViewerDest = state.destination is GalleryDestination.Viewer
     Scaffold(
-        containerColor = AmoledPalette.Surface,
+        containerColor = if (isViewerDest) AmoledPalette.Scrim else AmoledPalette.Surface,
+        contentWindowInsets = if (isViewerDest) {
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        } else {
+            androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+        },
         snackbarHost = {
             SnackbarHost(snackbarHostState) { data ->
                 Snackbar(
@@ -221,12 +227,16 @@ private fun GalleryRoot(
         },
     ) { innerPadding ->
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(AmoledPalette.Surface)
-                .padding(innerPadding)
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+            modifier = if (isViewerDest) {
+                Modifier
+                    .fillMaxSize()
+                    .background(AmoledPalette.Scrim)
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .background(AmoledPalette.Surface)
+                    .padding(innerPadding)
+            },
         ) {
             AnimatedContent(
                 targetState = state.destination,

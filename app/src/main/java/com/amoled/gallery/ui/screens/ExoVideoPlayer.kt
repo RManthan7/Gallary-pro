@@ -282,17 +282,26 @@ fun ExoVideoPlayerPage(
     // Smooth pinch-to-zoom & pan state
     var zoomScale by remember(item.uriString) { mutableFloatStateOf(1f) }
     var panOffset by remember(item.uriString) { mutableStateOf(Offset.Zero) }
+    var showZoomToast by remember(item.uriString) { mutableStateOf(false) }
 
     LaunchedEffect(isActive) {
         if (!isActive) {
             zoomScale = 1f
             panOffset = Offset.Zero
+            showZoomToast = false
             onZoomChanged(false)
         }
     }
 
     LaunchedEffect(zoomScale) {
-        onZoomChanged(zoomScale > 1.02f)
+        onZoomChanged(zoomScale > 1.04f)
+        if (zoomScale > 1.04f) {
+            showZoomToast = true
+            delay(1100L)
+            showZoomToast = false
+        } else {
+            showZoomToast = false
+        }
     }
 
     // Live DSP balance & mono updates (zero audio dropout)
@@ -475,13 +484,14 @@ fun ExoVideoPlayerPage(
                     do {
                         val event = awaitPointerEvent()
                         val pressedCount = event.changes.count { it.pressed }
-                        if (pressedCount >= 2 || zoomScale > 1.02f) {
-                            // Multi-touch pinch-to-zoom or panning while zoomed
+                        if (pressedCount >= 2) {
+                            // Actual multi-touch pinch-to-zoom + pan
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
-                            val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+                            val rawScale = zoomScale * zoomChange
+                            val newScale = if (rawScale < 1.04f) 1f else rawScale.coerceIn(1f, 4f)
                             zoomScale = newScale
-                            if (newScale > 1.02f) {
+                            if (newScale > 1.04f) {
                                 val maxX = (boxWidthPx * (newScale - 1f)) / 2f
                                 val maxY = (boxHeightPx * (newScale - 1f)) / 2f
                                 panOffset = Offset(
@@ -493,6 +503,17 @@ fun ExoVideoPlayerPage(
                             }
                             gestureHudLabel = null
                             event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1 && zoomScale > 1.04f) {
+                            // Single-finger panning ONLY while zoomed (never alters zoomScale!)
+                            val change = event.changes.first()
+                            val pan = change.position - change.previousPosition
+                            val maxX = (boxWidthPx * (zoomScale - 1f)) / 2f
+                            val maxY = (boxHeightPx * (zoomScale - 1f)) / 2f
+                            panOffset = Offset(
+                                x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (panOffset.y + pan.y).coerceIn(-maxY, maxY),
+                            )
+                            change.consume()
                         } else if (pressedCount == 1) {
                             val change = event.changes.first()
                             val delta = change.position - change.previousPosition
@@ -550,41 +571,37 @@ fun ExoVideoPlayerPage(
                 },
         )
 
-        // Subtle zoom pill when zoomed in
+        // Transient centered toast shown ONLY while actively zooming (fades out after 1.1s)
         AnimatedVisibility(
-            visible = zoomScale > 1.05f,
+            visible = showZoomToast,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 60.dp),
+            modifier = Modifier.align(Alignment.Center),
         ) {
             Text(
                 text = String.format(Locale.US, "%.1f×", zoomScale),
-                style = MonoSmTextStyle.copy(fontSize = 11.sp),
+                style = MaterialTheme.typography.titleMedium,
                 color = AmoledPalette.Primary,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(AmoledPalette.Scrim.copy(alpha = 0.72f))
+                    .background(AmoledPalette.Scrim.copy(alpha = 0.74f))
                     .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.5f), CircleShape)
-                    .clickable {
-                        zoomScale = 1f
-                        panOffset = Offset.Zero
-                    }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(horizontal = 16.dp, vertical = 7.dp),
             )
         }
 
-        // Non-intrusive warning pill when container has unsupported audio/video codec
+        // Non-intrusive warning pill positioned safely near top edge (never over video center)
         val trackWarn = unsupportedTrackHint
         if (trackWarn != null && playerError == null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 60.dp)
+                    .padding(top = 14.dp)
                     .clip(CircleShape)
-                    .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.88f))
+                    .background(AmoledPalette.SurfaceContainerHigh.copy(alpha = 0.86f))
                     .border(1.dp, AmoledPalette.Error.copy(alpha = 0.5f), CircleShape)
                     .clickable { ExternalVideoPlayerHelper.openExternal(context, item.uri, item.mimeType) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {

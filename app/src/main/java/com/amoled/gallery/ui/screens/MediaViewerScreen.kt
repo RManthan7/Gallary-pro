@@ -1,10 +1,13 @@
 package com.amoled.gallery.ui.screens
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -23,11 +26,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -69,6 +76,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -90,10 +98,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import com.amoled.gallery.data.MediaItem
 import com.amoled.gallery.ui.editor.EditorTool
@@ -144,6 +156,8 @@ fun MediaViewerScreen(
     }
 
     val context = LocalContext.current
+    val view = LocalView.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -160,8 +174,9 @@ fun MediaViewerScreen(
     var showShareMenu by remember { mutableStateOf(false) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
     var isCapturingFrame by remember { mutableStateOf(false) }
+    var transientCenterBadge by remember { mutableStateOf<String?>(null) }
 
-    // Media3 ExoPlayer state
+    // Media3 ExoPlayer state (defaults strictly to FIT so top/bottom edges are never cropped)
     var videoPlaying by remember { mutableStateOf(false) }
     var videoMuted by remember { mutableStateOf(false) }
     var videoPositionMs by remember { mutableLongStateOf(0L) }
@@ -176,6 +191,45 @@ fun MediaViewerScreen(
 
     val currentItem = items.getOrNull(pagerState.currentPage) ?: items.first()
     val isLandscapeVideo = isLandscape && currentItem.isVideo
+
+    // True immersive full-screen: hide status bar + navigation bar in landscape video, restore cleanly on portrait / exit
+    DisposableEffect(isLandscapeVideo, activity, view) {
+        val window = activity?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, view)
+            val prevCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes.layoutInDisplayCutoutMode
+            } else 0
+            if (isLandscapeVideo) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    window.attributes = lp
+                }
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                if (isLandscapeVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    lp.layoutInDisplayCutoutMode = prevCutoutMode
+                    window.attributes = lp
+                }
+            }
+        } else {
+            onDispose { }
+        }
+    }
+
+    LaunchedEffect(transientCenterBadge) {
+        if (transientCenterBadge != null) {
+            delay(1000L)
+            transientCenterBadge = null
+        }
+    }
 
     fun bumpInteraction() {
         chromeVisible = true
@@ -304,7 +358,26 @@ fun MediaViewerScreen(
             }
         }
 
-        // Top overlay chrome (ultra-slim transparent gradient in landscape video)
+        // Transient centered pill only shown briefly when user actively changes speed or aspect
+        AnimatedVisibility(
+            visible = transientCenterBadge != null,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Text(
+                text = transientCenterBadge.orEmpty(),
+                style = MaterialTheme.typography.titleMedium,
+                color = AmoledPalette.Primary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(AmoledPalette.Scrim.copy(alpha = 0.78f))
+                    .border(1.dp, AmoledPalette.Primary.copy(alpha = 0.55f), CircleShape)
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            )
+        }
+
+        // Top overlay chrome (safe insets applied STRICTLY to overlay chrome, never squeezing video!)
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(tween(180)),
@@ -318,6 +391,10 @@ fun MediaViewerScreen(
                         Brush.verticalGradient(
                             colors = listOf(AmoledPalette.Scrim.copy(alpha = if (isLandscapeVideo) 0.7f else 0.82f), Color.Transparent)
                         )
+                    )
+                    .then(
+                        if (isLandscapeVideo) Modifier.displayCutoutPadding()
+                        else Modifier.statusBarsPadding().displayCutoutPadding()
                     )
                     .padding(horizontal = if (isLandscapeVideo) 12.dp else 14.dp, vertical = if (isLandscapeVideo) 6.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -451,6 +528,7 @@ fun MediaViewerScreen(
                                 colors = listOf(Color.Transparent, AmoledPalette.Scrim.copy(alpha = 0.78f))
                             )
                         )
+                        .displayCutoutPadding()
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -499,7 +577,9 @@ fun MediaViewerScreen(
                             .clickable {
                                 bumpInteraction()
                                 val idx = PlaybackSpeedPresets.All.indexOfFirst { abs(it - playbackSpeed) < 0.01f }
-                                playbackSpeed = PlaybackSpeedPresets.All[(idx + 1) % PlaybackSpeedPresets.All.size]
+                                val next = PlaybackSpeedPresets.All[(idx + 1) % PlaybackSpeedPresets.All.size]
+                                playbackSpeed = next
+                                transientCenterBadge = PlaybackSpeedPresets.format(next)
                             }
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                     )
@@ -513,7 +593,9 @@ fun MediaViewerScreen(
                             .clickable {
                                 bumpInteraction()
                                 val modes = VideoAspectMode.entries
-                                aspectMode = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
+                                val next = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
+                                aspectMode = next
+                                transientCenterBadge = next.label
                             }
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                     )
@@ -543,6 +625,8 @@ fun MediaViewerScreen(
                                 colors = listOf(Color.Transparent, AmoledPalette.Scrim.copy(alpha = 0.88f))
                             )
                         )
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -624,7 +708,9 @@ fun MediaViewerScreen(
                                             .clickable {
                                                 bumpInteraction()
                                                 val idx = PlaybackSpeedPresets.All.indexOfFirst { abs(it - playbackSpeed) < 0.01f }
-                                                playbackSpeed = PlaybackSpeedPresets.All[(idx + 1) % PlaybackSpeedPresets.All.size]
+                                                val next = PlaybackSpeedPresets.All[(idx + 1) % PlaybackSpeedPresets.All.size]
+                                                playbackSpeed = next
+                                                transientCenterBadge = PlaybackSpeedPresets.format(next)
                                             }
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
@@ -638,7 +724,9 @@ fun MediaViewerScreen(
                                             .clickable {
                                                 bumpInteraction()
                                                 val modes = VideoAspectMode.entries
-                                                aspectMode = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
+                                                val next = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
+                                                aspectMode = next
+                                                transientCenterBadge = next.label
                                             }
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
