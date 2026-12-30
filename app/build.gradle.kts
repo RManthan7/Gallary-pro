@@ -1,7 +1,12 @@
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.ksp)
 }
 
 android {
@@ -29,7 +34,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Optional CI signing via environment variables; falls back to unsigned APK
             val keystorePath = System.getenv("KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank()) {
                 signingConfig = signingConfigs.create("ciRelease") {
@@ -60,6 +64,11 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        // Keep TFLite models uncompressed for zero-copy mmap inference
+        noCompress += "tflite"
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -69,6 +78,69 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+// Build-time download of real on-device neural TFLite models (keeps Git repo clean & CI green)
+val aiModels = mapOf(
+    "mobilefacenet.tflite" to "https://raw.githubusercontent.com/MCarlomagno/FaceRecognitionAuth/master/assets/mobilefacenet.tflite",
+    "selfie_segmenter.tflite" to "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+    "deeplab_v3.tflite" to "https://storage.googleapis.com/mediapipe-models/image_segmenter/deeplab_v3/float32/1/deeplab_v3.tflite",
+)
+
+val modelsDir = layout.projectDirectory.dir("src/main/assets/models")
+
+val downloadAiModels by tasks.registering {
+    group = "ai"
+    description = "Downloads MobileFaceNet, Selfie Segmenter, and DeepLab-v3 TFLite models for bundling"
+    outputs.dir(modelsDir)
+    doLast {
+        val dir = modelsDir.asFile
+        if (!dir.exists()) dir.mkdirs()
+        aiModels.forEach { (fileName, urlStr) ->
+            val target = dir.resolve(fileName)
+            if (target.exists() && target.length() > 50_000L) {
+                logger.lifecycle("AI model cached: $fileName (${target.length() / 1024} KB)")
+                return@forEach
+            }
+            var success = false
+            var lastErr: Throwable? = null
+            for (attempt in 1..2) {
+                try {
+                    val tmp = dir.resolve("$fileName.part")
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = true
+                        connectTimeout = 20_000
+                        readTimeout = 60_000
+                        setRequestProperty("User-Agent", "Gallary-Gradle-Build/1.0")
+                    }
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    conn.disconnect()
+                    if (tmp.length() > 50_000L) {
+                        if (target.exists()) target.delete()
+                        tmp.renameTo(target)
+                        logger.lifecycle("Downloaded AI model: $fileName (${target.length() / 1024} KB)")
+                        success = true
+                        break
+                    } else {
+                        tmp.delete()
+                    }
+                } catch (e: Throwable) {
+                    lastErr = e
+                }
+            }
+            if (!success) {
+                logger.warn("Could not download $fileName (${lastErr?.message}); runtime fallback remains active.")
+            }
+        }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(downloadAiModels)
 }
 
 dependencies {
@@ -92,7 +164,15 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)
 
-    // Thin Play Services ML Kit clients (no oversized bundled native blobs)
+    // Room database for persistent neural face embeddings & scan tracking
+    implementation(libs.androidx.room.runtime)
+    implementation(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
+
+    // Real on-device TensorFlow Lite runtime for MobileFaceNet + Selfie/DeepLab-v3 segmentation
+    implementation(libs.tensorflow.lite)
+
+    // Thin Play Services ML Kit clients (face detection/landmarks, OCR, doc scanner, subject seg)
     implementation(libs.play.services.mlkit.face.detection)
     implementation(libs.play.services.mlkit.subject.segmentation)
     implementation(libs.play.services.mlkit.text.recognition)
@@ -101,9 +181,10 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.video)
 
-    // Media3 / ExoPlayer for wide format playback (MP4, MKV, WebM, MOV) + custom PCM L/R balance DSP
+    // Media3 / ExoPlayer + Jellyfin FFmpeg software decoder fallback (AC3, E-AC3, DTS, TrueHD, Opus, FLAC, etc.)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.ui)
+    implementation(libs.jellyfin.media3.ffmpeg)
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

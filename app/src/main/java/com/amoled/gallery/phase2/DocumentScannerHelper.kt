@@ -115,9 +115,9 @@ object DocumentScannerHelper {
 
     suspend fun scanDocument(context: Context, imageUri: Uri): DocumentScanResult =
         withContext(Dispatchers.IO) {
-            val raw = HeifConverter.decodeBitmap(context, imageUri)
+            val raw = HeifConverter.decodeBoundedBitmap(context, imageUri, maxSide = 1280)
                 ?: throw IllegalStateException("Could not decode image for document scan")
-            val working = OnDeviceSegmenter.downscaleIfNeeded(raw, maxSide = 1440)
+            val working = OnDeviceSegmenter.downscaleIfNeeded(raw, maxSide = 1280)
             if (working !== raw) raw.recycle()
 
             val quad = detectDocumentQuad(working)
@@ -128,7 +128,7 @@ object DocumentScannerHelper {
             if (quad != null && DocumentQuadMath.isValidQuad(quad, working.width.toFloat(), working.height.toFloat())) {
                 deskewed = perspectiveWarp(working, quad)
                 wasDeskewed = true
-                val (outW, outH) = DocumentQuadMath.computeOutputSize(quad)
+                val (outW, outH) = DocumentQuadMath.computeOutputSize(quad, maxDim = 1280)
                 boundsLabel = "${(outW * 100 / working.width).coerceIn(10, 100)}% × ${(outH * 100 / working.height).coerceIn(10, 100)}% · Deskewed"
             } else {
                 val rect = detectContentRect(working)
@@ -149,7 +149,7 @@ object DocumentScannerHelper {
 
             val lines = mutableListOf<String>()
             val fullText = try {
-                val visionText = withTimeoutOrNull(6_000L) {
+                val visionText = withTimeoutOrNull(4_500L) {
                     recognizer.process(InputImage.fromBitmap(magicColor, 0)).await()
                 }
                 visionText?.textBlocks?.forEach { block ->
@@ -179,7 +179,7 @@ object DocumentScannerHelper {
      * (minimum/maximum x+y and y-x over candidate document boundary pixels).
      */
     private fun detectDocumentQuad(source: Bitmap): List<QuadPoint>? {
-        val sample = OnDeviceSegmenter.downscaleIfNeeded(source, maxSide = 220)
+        val sample = OnDeviceSegmenter.downscaleIfNeeded(source, maxSide = 160)
         val sw = sample.width
         val sh = sample.height
         val px = IntArray(sw * sh)
@@ -356,22 +356,28 @@ object DocumentScannerHelper {
             }
         }
         val gain = (250f / p90).coerceIn(1.0f, 1.6f)
+        val lut = IntArray(256) { v ->
+            val boosted = (v * gain).coerceIn(0f, 255f)
+            (((boosted - 128f) * 1.24f) + 134f).toInt().coerceIn(0, 255)
+        }
 
         for (i in src.indices) {
             val c = src[i]
-            val r0 = (Color.red(c) * gain).coerceIn(0f, 255f)
-            val g0 = (Color.green(c) * gain).coerceIn(0f, 255f)
-            val b0 = (Color.blue(c) * gain).coerceIn(0f, 255f)
-            val r = (((r0 - 128f) * 1.24f) + 134f).coerceIn(0f, 255f)
-            val g = (((g0 - 128f) * 1.24f) + 134f).coerceIn(0f, 255f)
-            val b = (((b0 - 128f) * 1.24f) + 134f).coerceIn(0f, 255f)
-            val lum = 0.299f * r + 0.587f * g + 0.114f * b
-            val satBoost = if (lum > 235f) 0.4f else 1.18f
-            out[i] = Color.rgb(
-                (lum + (r - lum) * satBoost).toInt().coerceIn(0, 255),
-                (lum + (g - lum) * satBoost).toInt().coerceIn(0, 255),
-                (lum + (b - lum) * satBoost).toInt().coerceIn(0, 255),
-            )
+            val r = lut[Color.red(c)]
+            val g = lut[Color.green(c)]
+            val b = lut[Color.blue(c)]
+            val lum = (r * 77 + g * 150 + b * 29) shr 8
+            if (lum > 235) {
+                val nr = (lum + ((r - lum) * 2) / 5).coerceIn(0, 255)
+                val ng = (lum + ((g - lum) * 2) / 5).coerceIn(0, 255)
+                val nb = (lum + ((b - lum) * 2) / 5).coerceIn(0, 255)
+                out[i] = Color.rgb(nr, ng, nb)
+            } else {
+                val nr = (lum + ((r - lum) * 118) / 100).coerceIn(0, 255)
+                val ng = (lum + ((g - lum) * 118) / 100).coerceIn(0, 255)
+                val nb = (lum + ((b - lum) * 118) / 100).coerceIn(0, 255)
+                out[i] = Color.rgb(nr, ng, nb)
+            }
         }
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }

@@ -76,6 +76,7 @@ fun MemoriesScreen(
     onOpenCustomCollection: (CustomCollection) -> Unit,
     onOpenFaceCluster: (FaceCluster) -> Unit,
     onOpenCleaner: () -> Unit,
+    onOpenOcrSearch: () -> Unit = {},
     onScanOcr: () -> Unit,
     onScanFaces: () -> Unit,
     onReIndexFaces: () -> Unit,
@@ -346,7 +347,7 @@ fun MemoriesScreen(
                     } else {
                         "${state.ocrIndexedCount} indexed"
                     },
-                    onClick = onScanOcr,
+                    onClick = onOpenOcrSearch,
                     modifier = Modifier.weight(1f),
                 )
             }

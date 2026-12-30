@@ -105,15 +105,20 @@ object ExternalVideoPlayerHelper {
         displayName: String,
         relativePath: String,
         mimeType: String,
+        durationMs: Long = 0L,
     ): Boolean {
         val name = displayName.lowercase(Locale.US)
         val path = relativePath.lowercase(Locale.US)
         val mime = mimeType.lowercase(Locale.US)
+        val inPlayitDir = path.contains("playit")
+        val looksLikePlaceholder = inPlayitDir && durationMs in 1L..8_000L &&
+            (name.contains("playit") || name.contains("protect") || name.contains("notice") || mime == "application/octet-stream")
         return name.endsWith(".playit") ||
             name.endsWith(".pdl") ||
             name.contains("_playit") ||
             name.contains("playit_") ||
-            path.contains("playit") && (mime == "application/octet-stream" || name.endsWith(".bin") || name.endsWith(".dat")) ||
+            (inPlayitDir && (mime == "application/octet-stream" || name.endsWith(".bin") || name.endsWith(".dat"))) ||
+            looksLikePlaceholder ||
             mime == "application/octet-stream"
     }
 

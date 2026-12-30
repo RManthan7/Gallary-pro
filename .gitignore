@@ -11,3 +11,5 @@
 *.keystore
 *.jks
 !gradle/wrapper/gradle-wrapper.jar
+.kotlin/
+app/src/main/assets/models/*.tflite

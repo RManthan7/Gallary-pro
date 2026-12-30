@@ -28,18 +28,22 @@ class FaceClusteringMathTest {
     @Test
     fun consolidateClusters_separatesDistinctPeopleAndMergesCloseMatches() {
         val personA1 = FaceClusteringMath.normalize(floatArrayOf(1f, 0f, 0f, 0f))
-        val personA2 = FaceClusteringMath.normalize(floatArrayOf(0.84f, 0.54f, 0f, 0f)) // cos ~0.84 -> same person
-        val personB = FaceClusteringMath.normalize(floatArrayOf(0.55f, 0.83f, 0f, 0f))  // cos ~0.55 vs A1 -> separate person
-        val personC = FaceClusteringMath.normalize(floatArrayOf(0f, 0f, 1f, 0f))        // orthogonal -> separate person
+        val personA2 = FaceClusteringMath.normalize(floatArrayOf(0.72f, 0.69f, 0f, 0f)) // cos ~0.72 -> same person
+        val personB = FaceClusteringMath.normalize(floatArrayOf(0.32f, 0.95f, 0f, 0f))  // cos ~0.32 vs A1 -> distinct
+        val personC = FaceClusteringMath.normalize(floatArrayOf(0f, 0f, 1f, 0f))        // orthogonal -> distinct
 
         val merged = FaceClusteringMath.consolidateClusters(
             listOf(
-                FaceCluster("1", "Person 1", null, emptyList(), null, personA1),
-                FaceCluster("2", "Person 2", null, emptyList(), null, personA2),
-                FaceCluster("3", "Person 3", null, emptyList(), null, personB),
-                FaceCluster("4", "Person 4", null, emptyList(), null, personC),
+                FaceCluster("1", "Person 7", null, emptyList(), null, personA1),
+                FaceCluster("2", "Person 13", null, emptyList(), null, personA2),
+                FaceCluster("3", "Person 22", null, emptyList(), null, personB),
+                FaceCluster("4", "Mom", null, emptyList(), null, personC),
             )
         )
         assertEquals(3, merged.size)
+        // Custom name preserved, unnamed clusters renumbered cleanly
+        assertTrue(merged.any { it.label == "Mom" })
+        assertTrue(merged.any { it.label == "Person 1" })
+        assertTrue(merged.any { it.label == "Person 2" })
     }
 }

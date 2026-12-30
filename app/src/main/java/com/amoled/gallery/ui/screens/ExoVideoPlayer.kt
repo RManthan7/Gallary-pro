@@ -293,11 +293,12 @@ fun ExoVideoPlayerPage(
 
     val handle = remember(exoPlayer) { ExoPlayerHandle(exoPlayer, balanceProcessor) }
 
-    val likelyPlayitLocked = remember(item.uriString, item.displayName, item.relativePath, item.mimeType) {
+    val likelyPlayitLocked = remember(item.uriString, item.displayName, item.relativePath, item.mimeType, item.durationMs) {
         ExternalVideoPlayerHelper.isLikelyPlayitLocked(
             displayName = item.displayName,
             relativePath = item.relativePath,
             mimeType = item.mimeType,
+            durationMs = item.durationMs,
         )
     }
 

@@ -68,6 +68,7 @@ sealed interface GalleryDestination {
     data class Editor(val item: MediaItem, val initialTool: EditorTool? = null) : GalleryDestination
     data object Settings : GalleryDestination
     data object Cleaner : GalleryDestination
+    data object OcrSearch : GalleryDestination
     data class CollectionDetail(
         val title: String,
         val subtitle: String = "",
@@ -194,6 +195,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private val ocrIndex: StateFlow<Map<String, String>> = (ocrEngine?.observeIndex() ?: flowOf(emptyMap()))
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    val ocrIndexMap: StateFlow<Map<String, String>> = ocrIndex
 
     private val ocrProgress: StateFlow<OcrScanProgress> = (ocrEngine?.observeProgress() ?: flowOf(OcrScanProgress(0, 0, false)))
         .stateIn(viewModelScope, SharingStarted.Eagerly, OcrScanProgress(0, 0, false))
@@ -465,6 +467,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun openSettings() = pushDestination(GalleryDestination.Settings)
     fun openCleaner() = pushDestination(GalleryDestination.Cleaner)
+    fun openOcrSearch() = pushDestination(GalleryDestination.OcrSearch)
 
     fun openEditor(item: MediaItem, initialTool: EditorTool? = null) {
         clearSelection()
@@ -566,7 +569,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             is GalleryDestination.Viewer,
             is GalleryDestination.Settings,
-            is GalleryDestination.Cleaner -> {
+            is GalleryDestination.Cleaner,
+            is GalleryDestination.OcrSearch -> {
                 navigateBack()
                 BackOutcome.Handled
             }

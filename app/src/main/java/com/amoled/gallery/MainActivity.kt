@@ -68,6 +68,7 @@ import com.amoled.gallery.ui.screens.CleanerScreen
 import com.amoled.gallery.ui.screens.CollectionDetailScreen
 import com.amoled.gallery.ui.screens.MediaViewerScreen
 import com.amoled.gallery.ui.screens.MemoriesScreen
+import com.amoled.gallery.ui.screens.OcrSearchScreen
 import com.amoled.gallery.ui.screens.PhotosScreen
 import com.amoled.gallery.ui.screens.SettingsScreen
 import com.amoled.gallery.ui.theme.AmoledGalleryTheme
@@ -403,6 +404,22 @@ private fun GalleryRoot(
                     )
                 }
 
+                is GalleryDestination.OcrSearch -> {
+                    val liveOcrMap by vm.ocrIndexMap.collectAsStateWithLifecycle()
+                    OcrSearchScreen(
+                        allMedia = state.allMedia,
+                        settings = state.settings,
+                        ocrMap = liveOcrMap,
+                        ocrProgress = state.ocrProgress,
+                        smartTags = state.smartTags,
+                        onBack = ::handleBackAction,
+                        onReIndex = vm::scanOcrNow,
+                        onCancelScan = vm::cancelOcrScan,
+                        onOpenTag = vm::openSmartTag,
+                        onTapItem = { item, list -> vm.openViewer(item, list) },
+                    )
+                }
+
                 is GalleryDestination.Settings -> {
                     SettingsScreen(
                         settings = state.settings,
@@ -532,6 +549,7 @@ private fun GalleryRoot(
                                 onOpenCustomCollection = vm::openCustomCollection,
                                 onOpenFaceCluster = vm::openFaceCluster,
                                 onOpenCleaner = vm::openCleaner,
+                                onOpenOcrSearch = vm::openOcrSearch,
                                 onScanOcr = vm::scanOcrNow,
                                 onScanFaces = vm::scanFacesNow,
                                 onReIndexFaces = vm::reIndexFacesNow,

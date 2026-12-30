@@ -58,6 +58,15 @@ object OnDeviceSegmenter {
         SubjectSegmentation.getClient(options)
     }
 
+    @Volatile
+    private var tfliteEngine: TfliteSegmentationEngine? = null
+
+    private fun getTfliteEngine(context: Context): TfliteSegmentationEngine {
+        return tfliteEngine ?: synchronized(this) {
+            tfliteEngine ?: TfliteSegmentationEngine(context.applicationContext).also { tfliteEngine = it }
+        }
+    }
+
     suspend fun segmentForeground(
         context: Context,
         imageUri: Uri,
@@ -80,22 +89,44 @@ object OnDeviceSegmenter {
         if (working !== argb) argb.recycle()
         coroutineContext.ensureActive()
 
+        // 1. Try bundled offline TFLite Selfie Segmenter / DeepLab-v3 first (zero download wait!)
+        val tfliteResult = runCatching { getTfliteEngine(context).segment(working) }.getOrNull()
+        if (tfliteResult != null) {
+            val (rawCutout, label) = tfliteResult
+            working.recycle()
+            val refined = refineMaskEdges(rawCutout)
+            if (refined !== rawCutout) rawCutout.recycle()
+            return@withContext SegmentationOutput(
+                bitmap = refined,
+                usedMlKit = true,
+                engineLabel = label,
+            )
+        }
+
+        // 2. Try Play Services ML Kit Subject Segmentation
         var mlKitFailureNote: String? = null
         val mlKitBitmap: Bitmap? = try {
             val image = InputImage.fromBitmap(working, 0)
-            val result = subjectSegmenter.process(image).await()
-            val expectedCount = working.width * working.height
-            val mask = result.foregroundConfidenceMask
-            val candidate = when {
-                mask != null && mask.capacity() >= expectedCount -> applyConfidenceMask(working, mask)
-                result.foregroundBitmap != null -> ensureArgbWithAlpha(result.foregroundBitmap!!)
-                else -> null
+            val result = kotlinx.coroutines.withTimeoutOrNull(4_500L) {
+                subjectSegmenter.process(image).await()
             }
-            if (candidate != null && hasMeaningfulTransparency(candidate)) {
-                candidate
+            if (result != null) {
+                val expectedCount = working.width * working.height
+                val mask = result.foregroundConfidenceMask
+                val candidate = when {
+                    mask != null && mask.capacity() >= expectedCount -> applyConfidenceMask(working, mask)
+                    result.foregroundBitmap != null -> ensureArgbWithAlpha(result.foregroundBitmap!!)
+                    else -> null
+                }
+                if (candidate != null && hasMeaningfulTransparency(candidate)) {
+                    candidate
+                } else {
+                    candidate?.recycle()
+                    mlKitFailureNote = "ML Kit returned empty mask — used local cutout"
+                    null
+                }
             } else {
-                candidate?.recycle()
-                mlKitFailureNote = "ML Kit returned empty mask — used local cutout"
+                mlKitFailureNote = "ML Kit timed out — used local cutout"
                 null
             }
         } catch (e: Exception) {
@@ -248,12 +279,13 @@ object OnDeviceSegmenter {
             }
         }
 
+        // 5x5 color-guided bilateral feathering along edges for crisp hair & clothing cutouts
         val out = IntArray(w * h)
         for (y in 0 until h) {
             for (x in 0 until w) {
                 val idx = y * w + x
                 val px = pixels[idx]
-                if (y == 0 || y == h - 1 || x == 0 || x == w - 1) {
+                if (y < 2 || y >= h - 2 || x < 2 || x >= w - 2) {
                     out[idx] = if (refinedAlpha[idx] < 20) Color.TRANSPARENT else px
                     continue
                 }
@@ -262,15 +294,33 @@ object OnDeviceSegmenter {
                     (refinedAlpha[idx - 1] == 0) || (refinedAlpha[idx + 1] == 0) ||
                     (refinedAlpha[idx - w] == 0) || (refinedAlpha[idx + w] == 0)
                 if (isEdge && a > 0) {
-                    val sum = refinedAlpha[idx] * 4 +
-                        (refinedAlpha[idx - 1] + refinedAlpha[idx + 1] + refinedAlpha[idx - w] + refinedAlpha[idx + w]) * 2 +
-                        refinedAlpha[idx - w - 1] + refinedAlpha[idx - w + 1] +
-                        refinedAlpha[idx + w - 1] + refinedAlpha[idx + w + 1]
-                    val smoothA = (sum / 16).coerceIn(0, 255)
-                    val spillFactor = if (smoothA < 190) 0.94f else 1f
-                    val r = (Color.red(px) * spillFactor).toInt().coerceIn(0, 255)
-                    val g = (Color.green(px) * spillFactor).toInt().coerceIn(0, 255)
-                    val b = (Color.blue(px) * spillFactor).toInt().coerceIn(0, 255)
+                    val cr = Color.red(px)
+                    val cg = Color.green(px)
+                    val cb = Color.blue(px)
+                    var aSum = 0f
+                    var wSum = 0f
+                    for (dy in -2..2) {
+                        val ny = y + dy
+                        val rowOff = ny * w
+                        for (dx in -2..2) {
+                            val nIdx = rowOff + (x + dx)
+                            val npx = pixels[nIdx]
+                            val dr = Color.red(npx) - cr
+                            val dg = Color.green(npx) - cg
+                            val db = Color.blue(npx) - cb
+                            val colorDist2 = (dr * dr + dg * dg + db * db).toFloat()
+                            val spatialW = 1f / (1f + (dx * dx + dy * dy) * 0.45f)
+                            val rangeW = 1f / (1f + colorDist2 / 900f)
+                            val wt = spatialW * rangeW
+                            aSum += refinedAlpha[nIdx] * wt
+                            wSum += wt
+                        }
+                    }
+                    val smoothA = (aSum / max(1e-4f, wSum)).toInt().coerceIn(0, 255)
+                    val spillFactor = if (smoothA < 185) 0.93f else 1f
+                    val r = (cr * spillFactor).toInt().coerceIn(0, 255)
+                    val g = (cg * spillFactor).toInt().coerceIn(0, 255)
+                    val b = (cb * spillFactor).toInt().coerceIn(0, 255)
                     out[idx] = if (smoothA < 10) Color.TRANSPARENT else Color.argb(smoothA, r, g, b)
                 } else {
                     out[idx] = if (a < 10) Color.TRANSPARENT else Color.argb(a, Color.red(px), Color.green(px), Color.blue(px))

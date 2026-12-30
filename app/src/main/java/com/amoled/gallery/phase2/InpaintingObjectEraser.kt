@@ -174,10 +174,71 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
                 remaining -= filledThisPass
             }
 
-            // Phase 2: 40 Gauss-Seidel relaxation passes inside ROI mask (smooth harmonic fill)
-            val omega = 1.25f // Mild SOR acceleration for faster convergence across wide strokes
-            repeat(40) { pass ->
-                if (pass % 10 == 0) coroutineContext.ensureActive()
+            // Phase 2: Boundary-guided exemplar texture transfer (samples real 5x5 patches from unmasked ring!)
+            val ringSources = ArrayList<Int>(256)
+            for (ry in 3 until rh - 3 step 3) {
+                for (rx in 3 until rw - 3 step 3) {
+                    val idx = ry * rw + rx
+                    if (roiMask[idx]) continue
+                    // Only keep pure known 5x5 patches
+                    var pure = true
+                    outer@ for (dy in -2..2) {
+                        for (dx in -2..2) {
+                            if (roiMask[(ry + dy) * rw + (rx + dx)]) { pure = false; break@outer }
+                        }
+                    }
+                    if (pure) ringSources.add(idx)
+                }
+            }
+
+            if (ringSources.isNotEmpty()) {
+                val maxCandidates = min(ringSources.size, 64)
+                val stride = max(1, ringSources.size / maxCandidates)
+                val patchR = 2
+                for (ry in patchR until rh - patchR step 3) {
+                    if (ry % 12 == 0) coroutineContext.ensureActive()
+                    for (rx in patchR until rw - patchR step 3) {
+                        val cIdx = ry * rw + rx
+                        if (!roiMask[cIdx]) continue
+                        val tr = rArr[cIdx]; val tg = gArr[cIdx]; val tb = bArr[cIdx]
+                        var bestSrc = -1
+                        var bestErr = Float.MAX_VALUE
+                        var s = 0
+                        while (s < ringSources.size) {
+                            val cand = ringSources[s]
+                            val dr = rArr[cand] - tr
+                            val dg = gArr[cand] - tg
+                            val db = bArr[cand] - tb
+                            val err = dr * dr + dg * dg + db * db
+                            if (err < bestErr) {
+                                bestErr = err
+                                bestSrc = cand
+                            }
+                            s += stride
+                        }
+                        if (bestSrc >= 0 && bestErr < 3600f) {
+                            val srY = bestSrc / rw
+                            val srX = bestSrc % rw
+                            for (dy in -patchR..patchR) {
+                                for (dx in -patchR..patchR) {
+                                    val dstIdx = (ry + dy) * rw + (rx + dx)
+                                    if (!roiMask[dstIdx]) continue
+                                    val srcIdx = (srY + dy) * rw + (srX + dx)
+                                    // Blend 42% real texture exemplar over harmonic color base for natural grain
+                                    rArr[dstIdx] = rArr[dstIdx] * 0.58f + rArr[srcIdx] * 0.42f
+                                    gArr[dstIdx] = gArr[dstIdx] * 0.58f + gArr[srcIdx] * 0.42f
+                                    bArr[dstIdx] = bArr[dstIdx] * 0.58f + bArr[srcIdx] * 0.42f
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 3: 24 SOR Gauss-Seidel passes smooth any patch boundaries cleanly
+            val omega = 1.22f
+            repeat(24) { pass ->
+                if (pass % 8 == 0) coroutineContext.ensureActive()
                 for (ry in 1 until rh - 1) {
                     val row = ry * rw
                     for (rx in 1 until rw - 1) {
@@ -193,7 +254,7 @@ class InpaintingObjectEraser(private val context: Context) : ObjectEraser {
                 }
             }
 
-            // Phase 3: Write ROI back with subtle micro-grain + 1px feathered boundary blend
+            // Phase 4: Write ROI back with subtle micro-grain + 1px feathered boundary blend
             val outPixels = pixels.copyOf()
             val rng = Random(42)
             for (ry in 0 until rh) {
