@@ -85,4 +85,60 @@ class ByokCloudClientTest {
         )
         assertFalse(ByokCloudClient.isConfigured("https://example.com", "  \n "))
     }
+
+    @Test
+    fun formatExceptionDiagnostic_reportsDnsSslAndTimeoutDuration() {
+        val dns = ByokCloudClient.formatExceptionDiagnostic(
+            java.net.UnknownHostException("generativelanguage.googleapis.com"),
+            elapsedMs = 1_400L,
+            connectTimeoutMs = 30_000,
+            readTimeoutMs = 30_000,
+        )
+        assertTrue(dns.contains("DNS") && dns.contains("1.4s"))
+
+        val ssl = ByokCloudClient.formatExceptionDiagnostic(
+            javax.net.ssl.SSLHandshakeException("Handshake failed"),
+            elapsedMs = 800L,
+            connectTimeoutMs = 30_000,
+            readTimeoutMs = 30_000,
+        )
+        assertTrue(ssl.contains("SSL/TLS") && ssl.contains("0.8s"))
+
+        val timeout = ByokCloudClient.formatExceptionDiagnostic(
+            java.net.SocketTimeoutException("timeout"),
+            elapsedMs = 30_100L,
+            connectTimeoutMs = 30_000,
+            readTimeoutMs = 30_000,
+        )
+        assertTrue(timeout.contains("30.1s") && timeout.contains("connect 30s") && timeout.contains("read 30s"))
+    }
+
+    @Test
+    fun executeWith503Retry_retriesOnceAfter2SecondsOn503Only() {
+        var calls = 0
+        val sleeps = mutableListOf<Long>()
+        val recovered = ByokCloudClient.executeWith503Retry(
+            retryDelayMs = 2_000L,
+            sleepFn = { sleeps.add(it) },
+        ) {
+            calls++
+            if (calls == 1) 503 to "Service Unavailable" else 200 to "OK"
+        }
+        assertEquals(200, recovered.first)
+        assertEquals(2, calls)
+        assertEquals(listOf(2_000L), sleeps)
+
+        var errCalls = 0
+        val errSleeps = mutableListOf<Long>()
+        val badKey = ByokCloudClient.executeWith503Retry(
+            retryDelayMs = 2_000L,
+            sleepFn = { errSleeps.add(it) },
+        ) {
+            errCalls++
+            400 to "Bad Request"
+        }
+        assertEquals(400, badKey.first)
+        assertEquals(1, errCalls)
+        assertTrue(errSleeps.isEmpty())
+    }
 }

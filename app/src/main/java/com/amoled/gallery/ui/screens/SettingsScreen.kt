@@ -914,7 +914,7 @@ fun SettingsScreen(
                                     when (result) {
                                         is CloudTextResult.Success -> {
                                             testStatusOk = true
-                                            testStatusMessage = "Connected"
+                                            testStatusMessage = result.text
                                         }
                                         is CloudTextResult.Failure -> {
                                             testStatusOk = false

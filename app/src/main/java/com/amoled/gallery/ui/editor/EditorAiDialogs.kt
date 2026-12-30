@@ -329,7 +329,7 @@ fun PromptGeneratorDialog(
 ) {
     val context = LocalContext.current
     var tabIndex by remember { mutableIntStateOf(1) }
-    var customInstruction by remember(prompts.variationSeed == 0) { mutableStateOf(prompts.customInstruction) }
+    var customInstruction by remember { mutableStateOf(prompts.customInstruction) }
     val activeText = when (tabIndex) {
         0 -> prompts.shortPrompt
         1 -> prompts.detailedPrompt

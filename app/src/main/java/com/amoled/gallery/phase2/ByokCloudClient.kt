@@ -202,10 +202,60 @@ object ByokCloudClient {
             .toString()
     }
 
+    private const val CONNECT_TIMEOUT_MS = 30_000
+    private const val READ_TIMEOUT_MS = 30_000
+    private const val IMAGE_READ_TIMEOUT_MS = 60_000
+    private const val RETRY_503_DELAY_MS = 2_000L
+
     /**
-     * Lightweight connection test using the exact entered URL and API key.
-     * Returns [CloudTextResult.Success] ("Connected") on HTTP 2xx, or [CloudTextResult.Failure]
-     * with the exact HTTP status code and error message.
+     * Retries once after [retryDelayMs] if the server responds with HTTP 503 (Service Unavailable).
+     */
+    internal fun executeWith503Retry(
+        retryDelayMs: Long = RETRY_503_DELAY_MS,
+        sleepFn: (Long) -> Unit = { Thread.sleep(it) },
+        call: () -> Pair<Int, String>,
+    ): Pair<Int, String> {
+        val first = call()
+        if (first.first != 503) return first
+        if (retryDelayMs > 0L) {
+            runCatching { sleepFn(retryDelayMs) }
+        }
+        return call()
+    }
+
+    internal fun formatElapsedSec(elapsedMs: Long): String {
+        val tenths = (elapsedMs.coerceAtLeast(0L) / 100L)
+        return "${tenths / 10}.${tenths % 10}"
+    }
+
+    /**
+     * Produces actionable diagnostics for DNS, SSL/TLS, connection refusal, and timeout duration.
+     */
+    internal fun formatExceptionDiagnostic(
+        error: Throwable,
+        elapsedMs: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): String {
+        val elapsed = formatElapsedSec(elapsedMs)
+        return when (error) {
+            is java.net.UnknownHostException ->
+                "DNS lookup failed: could not resolve ${error.message ?: "host"} (${elapsed}s)"
+            is javax.net.ssl.SSLException ->
+                "SSL/TLS error: ${error.message?.take(140) ?: error::class.java.simpleName} (${elapsed}s)"
+            is java.net.ConnectException ->
+                "Connection failed: ${error.message?.take(140) ?: "host unreachable"} (${elapsed}s)"
+            is java.net.SocketTimeoutException ->
+                "Timed out after ${elapsed}s (connect ${connectTimeoutMs / 1000}s / read ${readTimeoutMs / 1000}s)"
+            else ->
+                "${error::class.java.simpleName}: ${error.message?.take(140) ?: "network error"} (${elapsed}s)"
+        }
+    }
+
+    /**
+     * Minimal text-only connection ping (no image) using the exact entered URL and API key.
+     * Returns [CloudTextResult.Success] ("Connected (X.Xs)") on HTTP 2xx, or [CloudTextResult.Failure]
+     * with exact DNS, SSL, HTTP status, or timeout-duration diagnostics.
      */
     fun testConnection(endpoint: String, apiKey: String): CloudTextResult {
         val cleanEp = sanitizeEndpoint(endpoint)
@@ -219,8 +269,9 @@ object ByokCloudClient {
         if (cleanKey.isBlank() && !cleanEp.contains("key=", ignoreCase = true)) {
             return CloudTextResult.Failure("Please enter an API key")
         }
+        val startMs = System.currentTimeMillis()
         return try {
-            if (isGeminiEndpoint(cleanEp)) {
+            val (code, body) = if (isGeminiEndpoint(cleanEp)) {
                 val url = normalizeGeminiUrl(cleanEp)
                 val payload = JSONObject()
                     .put(
@@ -231,22 +282,14 @@ object ByokCloudClient {
                     )
                     .put("generationConfig", JSONObject().put("maxOutputTokens", 8))
                     .toString()
-                val (code, body) = executePost(
-                    url = url,
-                    jsonPayload = payload,
-                    headers = buildMap {
-                        put("Content-Type", "application/json")
-                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
-                            put("x-goog-api-key", cleanKey)
-                        }
-                    },
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 15_000,
-                )
-                if (code in 200..299) {
-                    CloudTextResult.Success("Connected", "Gemini BYOK")
-                } else {
-                    CloudTextResult.Failure(parseErrorSummary(code, body))
+                val headers = buildMap {
+                    put("Content-Type", "application/json")
+                    if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                        put("x-goog-api-key", cleanKey)
+                    }
+                }
+                executeWith503Retry {
+                    executePost(url, payload, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
                 }
             } else {
                 val payload = JSONObject()
@@ -259,24 +302,33 @@ object ByokCloudClient {
                         )
                     )
                     .toString()
-                val (code, body) = executePost(
-                    url = cleanEp,
-                    jsonPayload = payload,
-                    headers = mapOf(
-                        "Content-Type" to "application/json",
-                        "Authorization" to "Bearer $cleanKey",
-                    ),
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 15_000,
+                val headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Authorization" to "Bearer $cleanKey",
                 )
-                if (code in 200..299) {
-                    CloudTextResult.Success("Connected", "Cloud BYOK")
-                } else {
-                    CloudTextResult.Failure(parseErrorSummary(code, body))
+                executeWith503Retry {
+                    executePost(cleanEp, payload, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
                 }
             }
+            val elapsed = formatElapsedSec(System.currentTimeMillis() - startMs)
+            if (code in 200..299) {
+                CloudTextResult.Success(
+                    text = "Connected (${elapsed}s)",
+                    engineLabel = if (isGeminiEndpoint(cleanEp)) "Gemini BYOK" else "Cloud BYOK",
+                )
+            } else {
+                val retryNote = if (code == 503) " after retry" else ""
+                CloudTextResult.Failure("${parseErrorSummary(code, body)}$retryNote (${elapsed}s)")
+            }
         } catch (e: Exception) {
-            CloudTextResult.Failure(e.message?.take(140) ?: e::class.java.simpleName)
+            CloudTextResult.Failure(
+                formatExceptionDiagnostic(
+                    error = e,
+                    elapsedMs = System.currentTimeMillis() - startMs,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = READ_TIMEOUT_MS,
+                )
+            )
         }
     }
 
@@ -314,24 +366,24 @@ object ByokCloudClient {
             append(variationNote)
         }
 
+        val startMs = System.currentTimeMillis()
         return try {
             if (isGeminiEndpoint(cleanEp)) {
                 val url = normalizeGeminiUrl(cleanEp)
                 val payload = buildGeminiVisionPayload(systemPrompt, b64, requestImageOutput = false)
-                val (code, body) = executePost(
-                    url = url,
-                    jsonPayload = payload,
-                    headers = buildMap {
-                        put("Content-Type", "application/json")
-                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
-                            put("x-goog-api-key", cleanKey)
-                        }
-                    },
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 25_000,
-                )
+                val headers = buildMap {
+                    put("Content-Type", "application/json")
+                    if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                        put("x-goog-api-key", cleanKey)
+                    }
+                }
+                val (code, body) = executeWith503Retry {
+                    executePost(url, payload, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+                }
                 if (code !in 200..299) {
-                    return CloudTextResult.Failure(parseErrorSummary(code, body))
+                    val elapsed = formatElapsedSec(System.currentTimeMillis() - startMs)
+                    val retryNote = if (code == 503) " after retry" else ""
+                    return CloudTextResult.Failure("${parseErrorSummary(code, body)}$retryNote (${elapsed}s)")
                 }
                 val text = parseGeminiText(body)
                     ?: return CloudTextResult.Failure("Gemini returned empty response")
@@ -358,18 +410,17 @@ object ByokCloudClient {
                         )
                     )
                 }.toString()
-                val (code, body) = executePost(
-                    url = cleanEp,
-                    jsonPayload = payload,
-                    headers = mapOf(
-                        "Content-Type" to "application/json",
-                        "Authorization" to "Bearer $cleanKey",
-                    ),
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 25_000,
+                val headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Authorization" to "Bearer $cleanKey",
                 )
+                val (code, body) = executeWith503Retry {
+                    executePost(cleanEp, payload, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+                }
                 if (code !in 200..299) {
-                    return CloudTextResult.Failure(parseErrorSummary(code, body))
+                    val elapsed = formatElapsedSec(System.currentTimeMillis() - startMs)
+                    val retryNote = if (code == 503) " after retry" else ""
+                    return CloudTextResult.Failure("${parseErrorSummary(code, body)}$retryNote (${elapsed}s)")
                 }
                 val text = JSONObject(body)
                     .optJSONArray("choices")
@@ -382,7 +433,14 @@ object ByokCloudClient {
                 CloudTextResult.Success(text, "Cloud Vision BYOK")
             }
         } catch (e: Exception) {
-            CloudTextResult.Failure(e.message?.take(140) ?: e::class.java.simpleName)
+            CloudTextResult.Failure(
+                formatExceptionDiagnostic(
+                    error = e,
+                    elapsedMs = System.currentTimeMillis() - startMs,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = READ_TIMEOUT_MS,
+                )
+            )
         }
     }
 
@@ -398,25 +456,25 @@ object ByokCloudClient {
             return CloudImageResult.Failure("Cloud endpoint/API key not configured")
         }
         val b64 = encodeJpegBase64(composited, maxSide = 960, quality = 84)
+        val startMs = System.currentTimeMillis()
         return try {
             if (isGeminiEndpoint(cleanEp)) {
                 val url = normalizeGeminiUrl(cleanEp)
                 val editPrompt = "Transform this image following the sketch lines and style instructions. Return the rendered image. Style: $prompt"
                 val payload = buildGeminiVisionPayload(editPrompt, b64, requestImageOutput = true)
-                val (code, body) = executePost(
-                    url = url,
-                    jsonPayload = payload,
-                    headers = buildMap {
-                        put("Content-Type", "application/json")
-                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
-                            put("x-goog-api-key", cleanKey)
-                        }
-                    },
-                    connectTimeoutMs = 15_000,
-                    readTimeoutMs = 55_000,
-                )
+                val headers = buildMap {
+                    put("Content-Type", "application/json")
+                    if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                        put("x-goog-api-key", cleanKey)
+                    }
+                }
+                val (code, body) = executeWith503Retry {
+                    executePost(url, payload, headers, CONNECT_TIMEOUT_MS, IMAGE_READ_TIMEOUT_MS)
+                }
                 if (code !in 200..299) {
-                    return CloudImageResult.Failure(parseErrorSummary(code, body))
+                    val elapsed = formatElapsedSec(System.currentTimeMillis() - startMs)
+                    val retryNote = if (code == 503) " after retry" else ""
+                    return CloudImageResult.Failure("${parseErrorSummary(code, body)}$retryNote (${elapsed}s)")
                 }
                 val imgB64 = parseGeminiImageBase64(body)
                 if (imgB64.isNullOrBlank()) {
@@ -438,18 +496,17 @@ object ByokCloudClient {
                     put("image_base64", b64)
                     put("response_format", "b64_json")
                 }.toString()
-                val (code, body) = executePost(
-                    url = cleanEp,
-                    jsonPayload = payload,
-                    headers = mapOf(
-                        "Content-Type" to "application/json",
-                        "Authorization" to "Bearer $cleanKey",
-                    ),
-                    connectTimeoutMs = 15_000,
-                    readTimeoutMs = 55_000,
+                val headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Authorization" to "Bearer $cleanKey",
                 )
+                val (code, body) = executeWith503Retry {
+                    executePost(cleanEp, payload, headers, CONNECT_TIMEOUT_MS, IMAGE_READ_TIMEOUT_MS)
+                }
                 if (code !in 200..299) {
-                    return CloudImageResult.Failure(parseErrorSummary(code, body))
+                    val elapsed = formatElapsedSec(System.currentTimeMillis() - startMs)
+                    val retryNote = if (code == 503) " after retry" else ""
+                    return CloudImageResult.Failure("${parseErrorSummary(code, body)}$retryNote (${elapsed}s)")
                 }
                 val json = JSONObject(body)
                 val resultB64 = when {
@@ -468,7 +525,14 @@ object ByokCloudClient {
                 CloudImageResult.Success(bmp, "Cloud BYOK")
             }
         } catch (e: Exception) {
-            CloudImageResult.Failure(e.message?.take(140) ?: e::class.java.simpleName)
+            CloudImageResult.Failure(
+                formatExceptionDiagnostic(
+                    error = e,
+                    elapsedMs = System.currentTimeMillis() - startMs,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = IMAGE_READ_TIMEOUT_MS,
+                )
+            )
         }
     }
 
@@ -487,15 +551,17 @@ object ByokCloudClient {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
     ): Pair<Int, String> {
+        val payloadBytes = jsonPayload.toByteArray(Charsets.UTF_8)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             doOutput = true
+            setFixedLengthStreamingMode(payloadBytes.size)
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         return try {
-            conn.outputStream.use { it.write(jsonPayload.toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(payloadBytes) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
