@@ -96,8 +96,12 @@ class SettingsRepository(private val context: Context) {
             customCollections = collections,
             pinHash = prefs[Keys.PIN_HASH],
             pinSalt = prefs[Keys.PIN_SALT],
-            sketchCloudEndpoint = prefs[Keys.SKETCH_CLOUD_ENDPOINT].orEmpty(),
-            sketchCloudApiKey = prefs[Keys.SKETCH_CLOUD_API_KEY].orEmpty(),
+            sketchCloudEndpoint = com.amoled.gallery.phase2.ByokCloudClient.sanitizeEndpoint(
+                prefs[Keys.SKETCH_CLOUD_ENDPOINT].orEmpty()
+            ),
+            sketchCloudApiKey = com.amoled.gallery.phase2.ByokCloudClient.sanitizeApiKey(
+                prefs[Keys.SKETCH_CLOUD_API_KEY].orEmpty()
+            ),
         )
     }
 
@@ -215,8 +219,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun saveSketchCloudConfig(endpoint: String, apiKey: String) = update { prefs ->
-        prefs[Keys.SKETCH_CLOUD_ENDPOINT] = endpoint.trim()
-        prefs[Keys.SKETCH_CLOUD_API_KEY] = apiKey.trim()
+        prefs[Keys.SKETCH_CLOUD_ENDPOINT] = com.amoled.gallery.phase2.ByokCloudClient.sanitizeEndpoint(endpoint)
+        prefs[Keys.SKETCH_CLOUD_API_KEY] = com.amoled.gallery.phase2.ByokCloudClient.sanitizeApiKey(apiKey)
     }
 
     private suspend fun update(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

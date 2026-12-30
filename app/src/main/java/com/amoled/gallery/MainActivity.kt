@@ -373,13 +373,14 @@ private fun GalleryRoot(
                 }
 
                 is GalleryDestination.Editor -> {
+                    val liveSettings by vm.settings.collectAsStateWithLifecycle()
                     EditorScreen(
                         item = dest.item,
-                        convertHeifToJpeg = state.settings.convertHeifToJpeg,
+                        convertHeifToJpeg = liveSettings.convertHeifToJpeg,
                         initialTool = dest.initialTool,
                         ocrText = vm.ocrTextFor(dest.item.uriString),
-                        sketchCloudEndpoint = state.settings.sketchCloudEndpoint,
-                        sketchCloudApiKey = state.settings.sketchCloudApiKey,
+                        sketchCloudEndpoint = liveSettings.sketchCloudEndpoint,
+                        sketchCloudApiKey = liveSettings.sketchCloudApiKey,
                         onRequestBack = ::handleBackAction,
                         onUnsavedChangesChanged = { editorHasUnsavedChanges = it },
                         onSaved = { uri ->

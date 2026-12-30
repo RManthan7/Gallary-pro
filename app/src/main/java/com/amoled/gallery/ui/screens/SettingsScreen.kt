@@ -56,10 +56,12 @@ import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -72,6 +74,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,10 +92,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.amoled.gallery.data.GallerySettings
 import com.amoled.gallery.data.StartupTab
+import com.amoled.gallery.phase2.ByokCloudClient
+import com.amoled.gallery.phase2.CloudTextResult
 import com.amoled.gallery.phase2.FaceScanProgress
 import com.amoled.gallery.phase2.OcrScanProgress
 import com.amoled.gallery.ui.theme.AccentPresets
 import com.amoled.gallery.ui.theme.AmoledPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.amoled.gallery.ui.theme.AmoledSpacing
 import com.amoled.gallery.ui.theme.MonoSmTextStyle
 import com.amoled.gallery.video.AudioBalanceMath
@@ -843,8 +851,13 @@ fun SettingsScreen(
     }
 
     if (showByokDialog) {
+        val scope = rememberCoroutineScope()
         var endpoint by remember(settings.sketchCloudEndpoint) { mutableStateOf(settings.sketchCloudEndpoint) }
         var apiKey by remember(settings.sketchCloudApiKey) { mutableStateOf(settings.sketchCloudApiKey) }
+        var isTesting by remember { mutableStateOf(false) }
+        var testStatusOk by remember { mutableStateOf<Boolean?>(null) }
+        var testStatusMessage by remember { mutableStateOf<String?>(null) }
+
         AlertDialog(
             onDismissRequest = { showByokDialog = false },
             containerColor = AmoledPalette.SurfaceContainer,
@@ -858,25 +871,114 @@ fun SettingsScreen(
                     )
                     OutlinedTextField(
                         value = endpoint,
-                        onValueChange = { endpoint = it },
+                        onValueChange = {
+                            endpoint = it
+                            testStatusOk = null
+                            testStatusMessage = null
+                        },
                         label = { Text("HTTPS Endpoint URL") },
                         placeholder = { Text("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent") },
                         singleLine = true,
                     )
                     OutlinedTextField(
                         value = apiKey,
-                        onValueChange = { apiKey = it },
+                        onValueChange = {
+                            apiKey = it
+                            testStatusOk = null
+                            testStatusMessage = null
+                        },
                         label = { Text("API Key") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (isTesting) return@OutlinedButton
+                                val cleanEp = ByokCloudClient.sanitizeEndpoint(endpoint)
+                                val cleanKey = ByokCloudClient.sanitizeApiKey(apiKey)
+                                endpoint = cleanEp
+                                apiKey = cleanKey
+                                isTesting = true
+                                testStatusOk = null
+                                testStatusMessage = null
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        ByokCloudClient.testConnection(cleanEp, cleanKey)
+                                    }
+                                    isTesting = false
+                                    when (result) {
+                                        is CloudTextResult.Success -> {
+                                            testStatusOk = true
+                                            testStatusMessage = "Connected"
+                                        }
+                                        is CloudTextResult.Failure -> {
+                                            testStatusOk = false
+                                            testStatusMessage = result.reason
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !isTesting,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            if (isTesting) {
+                                CircularProgressIndicator(
+                                    color = AmoledPalette.Primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Testing...", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.OnSurface)
+                            } else {
+                                Text("Test", style = MaterialTheme.typography.labelSmall, color = AmoledPalette.Primary)
+                            }
+                        }
+                        if (testStatusOk == true && !testStatusMessage.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    tint = Color(0xFF22C55E),
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = testStatusMessage.orEmpty(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFF22C55E),
+                                )
+                            }
+                        }
+                    }
+                    if (testStatusOk == false && !testStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = testStatusMessage.orEmpty(),
+                            style = MonoSmTextStyle.copy(fontSize = 11.sp),
+                            color = AmoledPalette.Error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AmoledPalette.ErrorContainer.copy(alpha = 0.35f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
+                        val cleanEp = ByokCloudClient.sanitizeEndpoint(endpoint)
+                        val cleanKey = ByokCloudClient.sanitizeApiKey(apiKey)
                         showByokDialog = false
-                        onSaveSketchCloudConfig(endpoint, apiKey)
+                        onSaveSketchCloudConfig(cleanEp, cleanKey)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AmoledPalette.Primary,

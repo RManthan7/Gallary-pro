@@ -42,5 +42,5 @@ data class GallerySettings(
         get() = !pinHash.isNullOrBlank() && !pinSalt.isNullOrBlank()
 
     val hasSketchCloudConfigured: Boolean
-        get() = sketchCloudEndpoint.isNotBlank() && sketchCloudApiKey.isNotBlank()
+        get() = com.amoled.gallery.phase2.ByokCloudClient.isConfigured(sketchCloudEndpoint, sketchCloudApiKey)
 }

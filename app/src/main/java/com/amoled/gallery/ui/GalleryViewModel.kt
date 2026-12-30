@@ -911,11 +911,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun saveSketchCloudConfig(endpoint: String, apiKey: String) {
+        val cleanEndpoint = com.amoled.gallery.phase2.ByokCloudClient.sanitizeEndpoint(endpoint)
+        val cleanKey = com.amoled.gallery.phase2.ByokCloudClient.sanitizeApiKey(apiKey)
         viewModelScope.launch {
-            settingsRepo.saveSketchCloudConfig(endpoint, apiKey)
+            settingsRepo.saveSketchCloudConfig(cleanEndpoint, cleanKey)
             emitMessage(
-                if (endpoint.isNotBlank() && apiKey.isNotBlank()) "Sketch cloud BYOK saved"
-                else "Sketch rendering set to On-Device only"
+                if (com.amoled.gallery.phase2.ByokCloudClient.isConfigured(cleanEndpoint, cleanKey)) "Cloud AI (BYOK) saved"
+                else "Cloud AI set to On-Device only"
             )
         }
     }

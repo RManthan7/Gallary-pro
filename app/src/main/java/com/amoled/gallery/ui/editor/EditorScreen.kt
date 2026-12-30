@@ -203,7 +203,9 @@ fun EditorScreen(
     var sketchStyle by remember(item.uriString) { mutableStateOf(SketchStyle.NEON_AMOLED) }
     var sketchPrompt by remember(item.uriString) { mutableStateOf("") }
     var sketchResult by remember { mutableStateOf<SketchRenderResult?>(null) }
-    val isCloudSketchReady = com.amoled.gallery.phase2.ByokCloudClient.isConfigured(sketchCloudEndpoint, sketchCloudApiKey)
+    val isCloudSketchReady = remember(sketchCloudEndpoint, sketchCloudApiKey) {
+        com.amoled.gallery.phase2.ByokCloudClient.isConfigured(sketchCloudEndpoint, sketchCloudApiKey)
+    }
     var preferCloudSketch by remember(item.uriString, isCloudSketchReady) { mutableStateOf(isCloudSketchReady) }
 
     var isSaving by remember { mutableStateOf(false) }

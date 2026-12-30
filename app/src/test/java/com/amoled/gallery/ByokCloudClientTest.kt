@@ -66,4 +66,23 @@ class ByokCloudClientTest {
         assertTrue(summary.startsWith("HTTP 400:"))
         assertTrue(summary.contains("API key not valid"))
     }
+
+    @Test
+    fun sanitizeAndConfigured_handleWhitespaceNewlinesQuotesAndSchemeCase() {
+        val dirtyUrl = "  \"Https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent\n\"  "
+        val dirtyKey = "  \nAIzaSyTestKey123\r\n  "
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            ByokCloudClient.sanitizeEndpoint(dirtyUrl),
+        )
+        assertEquals("AIzaSyTestKey123", ByokCloudClient.sanitizeApiKey(dirtyKey))
+        assertTrue(ByokCloudClient.isConfigured(dirtyUrl, dirtyKey))
+        assertTrue(
+            ByokCloudClient.isConfigured(
+                "generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash",
+                dirtyKey,
+            )
+        )
+        assertFalse(ByokCloudClient.isConfigured("https://example.com", "  \n "))
+    }
 }

@@ -29,15 +29,57 @@ sealed class CloudImageResult {
  */
 object ByokCloudClient {
 
+    /**
+     * Strips whitespace, newlines, surrounding quotes, and zero-width characters from pasted URLs,
+     * normalizes scheme casing, and auto-prepends `https://` for bare Google AI Studio hosts.
+     */
+    fun sanitizeEndpoint(raw: String): String {
+        val cleaned = raw
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+            .trim('"', '\'')
+            .trim()
+        if (cleaned.isEmpty()) return ""
+        val withScheme = when {
+            cleaned.startsWith("https://", ignoreCase = true) ->
+                "https://" + cleaned.substring(8)
+            cleaned.startsWith("http://", ignoreCase = true) ->
+                "http://" + cleaned.substring(7)
+            cleaned.contains("generativelanguage.googleapis.com", ignoreCase = true) ||
+                cleaned.contains("api.openai.com", ignoreCase = true) ->
+                "https://$cleaned"
+            else -> cleaned
+        }
+        return withScheme
+    }
+
+    /**
+     * Strips whitespace, newlines, surrounding quotes, and invisible chars from pasted API keys.
+     */
+    fun sanitizeApiKey(raw: String): String {
+        return raw
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+            .trim('"', '\'')
+            .trim()
+    }
+
     fun isGeminiEndpoint(endpoint: String): Boolean {
-        val ep = endpoint.trim().lowercase()
+        val ep = sanitizeEndpoint(endpoint).lowercase()
         return ep.contains("generativelanguage.googleapis.com") || ep.contains(":generatecontent")
     }
 
     fun isConfigured(endpoint: String, apiKey: String): Boolean {
-        val ep = endpoint.trim()
-        if (ep.isBlank() || !ep.startsWith("https://")) return false
-        return apiKey.isNotBlank() || ep.contains("key=", ignoreCase = true)
+        val ep = sanitizeEndpoint(endpoint)
+        val key = sanitizeApiKey(apiKey)
+        if (ep.isBlank() || !ep.startsWith("https://", ignoreCase = true)) return false
+        return key.isNotBlank() || ep.contains("key=", ignoreCase = true)
     }
 
     /**
@@ -46,7 +88,7 @@ object ByokCloudClient {
      * automatically get `:generateContent` appended.
      */
     internal fun normalizeGeminiUrl(endpoint: String): String {
-        val trimmed = endpoint.trim()
+        val trimmed = sanitizeEndpoint(endpoint)
         if (trimmed.contains(":generateContent", ignoreCase = true)) return trimmed
         val qIdx = trimmed.indexOf('?')
         val base = (if (qIdx >= 0) trimmed.substring(0, qIdx) else trimmed).trimEnd('/')
@@ -160,6 +202,84 @@ object ByokCloudClient {
             .toString()
     }
 
+    /**
+     * Lightweight connection test using the exact entered URL and API key.
+     * Returns [CloudTextResult.Success] ("Connected") on HTTP 2xx, or [CloudTextResult.Failure]
+     * with the exact HTTP status code and error message.
+     */
+    fun testConnection(endpoint: String, apiKey: String): CloudTextResult {
+        val cleanEp = sanitizeEndpoint(endpoint)
+        val cleanKey = sanitizeApiKey(apiKey)
+        if (cleanEp.isBlank()) {
+            return CloudTextResult.Failure("Please enter an HTTPS endpoint URL")
+        }
+        if (!cleanEp.startsWith("https://", ignoreCase = true)) {
+            return CloudTextResult.Failure("Endpoint URL must start with https://")
+        }
+        if (cleanKey.isBlank() && !cleanEp.contains("key=", ignoreCase = true)) {
+            return CloudTextResult.Failure("Please enter an API key")
+        }
+        return try {
+            if (isGeminiEndpoint(cleanEp)) {
+                val url = normalizeGeminiUrl(cleanEp)
+                val payload = JSONObject()
+                    .put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Reply OK")))
+                        )
+                    )
+                    .put("generationConfig", JSONObject().put("maxOutputTokens", 8))
+                    .toString()
+                val (code, body) = executePost(
+                    url = url,
+                    jsonPayload = payload,
+                    headers = buildMap {
+                        put("Content-Type", "application/json")
+                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                            put("x-goog-api-key", cleanKey)
+                        }
+                    },
+                    connectTimeoutMs = 10_000,
+                    readTimeoutMs = 15_000,
+                )
+                if (code in 200..299) {
+                    CloudTextResult.Success("Connected", "Gemini BYOK")
+                } else {
+                    CloudTextResult.Failure(parseErrorSummary(code, body))
+                }
+            } else {
+                val payload = JSONObject()
+                    .put("model", "gpt-4o-mini")
+                    .put("max_tokens", 8)
+                    .put(
+                        "messages",
+                        JSONArray().put(
+                            JSONObject().put("role", "user").put("content", "Reply OK")
+                        )
+                    )
+                    .toString()
+                val (code, body) = executePost(
+                    url = cleanEp,
+                    jsonPayload = payload,
+                    headers = mapOf(
+                        "Content-Type" to "application/json",
+                        "Authorization" to "Bearer $cleanKey",
+                    ),
+                    connectTimeoutMs = 10_000,
+                    readTimeoutMs = 15_000,
+                )
+                if (code in 200..299) {
+                    CloudTextResult.Success("Connected", "Cloud BYOK")
+                } else {
+                    CloudTextResult.Failure(parseErrorSummary(code, body))
+                }
+            }
+        } catch (e: Exception) {
+            CloudTextResult.Failure(e.message?.take(140) ?: e::class.java.simpleName)
+        }
+    }
+
     fun requestVisionPrompt(
         bitmap: Bitmap,
         endpoint: String,
@@ -169,7 +289,9 @@ object ByokCloudClient {
         ocrText: String,
         variationSeed: Int,
     ): CloudTextResult {
-        if (!isConfigured(endpoint, apiKey)) {
+        val cleanEp = sanitizeEndpoint(endpoint)
+        val cleanKey = sanitizeApiKey(apiKey)
+        if (!isConfigured(cleanEp, cleanKey)) {
             return CloudTextResult.Failure("Cloud endpoint/API key not configured")
         }
         val b64 = encodeJpegBase64(bitmap, maxSide = 768, quality = 80)
@@ -193,16 +315,16 @@ object ByokCloudClient {
         }
 
         return try {
-            if (isGeminiEndpoint(endpoint)) {
-                val url = normalizeGeminiUrl(endpoint)
+            if (isGeminiEndpoint(cleanEp)) {
+                val url = normalizeGeminiUrl(cleanEp)
                 val payload = buildGeminiVisionPayload(systemPrompt, b64, requestImageOutput = false)
                 val (code, body) = executePost(
                     url = url,
                     jsonPayload = payload,
                     headers = buildMap {
                         put("Content-Type", "application/json")
-                        if (apiKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
-                            put("x-goog-api-key", apiKey.trim())
+                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                            put("x-goog-api-key", cleanKey)
                         }
                     },
                     connectTimeoutMs = 10_000,
@@ -237,11 +359,11 @@ object ByokCloudClient {
                     )
                 }.toString()
                 val (code, body) = executePost(
-                    url = endpoint.trim(),
+                    url = cleanEp,
                     jsonPayload = payload,
                     headers = mapOf(
                         "Content-Type" to "application/json",
-                        "Authorization" to "Bearer ${apiKey.trim()}",
+                        "Authorization" to "Bearer $cleanKey",
                     ),
                     connectTimeoutMs = 10_000,
                     readTimeoutMs = 25_000,
@@ -270,13 +392,15 @@ object ByokCloudClient {
         apiKey: String,
         prompt: String,
     ): CloudImageResult {
-        if (!isConfigured(endpoint, apiKey)) {
+        val cleanEp = sanitizeEndpoint(endpoint)
+        val cleanKey = sanitizeApiKey(apiKey)
+        if (!isConfigured(cleanEp, cleanKey)) {
             return CloudImageResult.Failure("Cloud endpoint/API key not configured")
         }
         val b64 = encodeJpegBase64(composited, maxSide = 960, quality = 84)
         return try {
-            if (isGeminiEndpoint(endpoint)) {
-                val url = normalizeGeminiUrl(endpoint)
+            if (isGeminiEndpoint(cleanEp)) {
+                val url = normalizeGeminiUrl(cleanEp)
                 val editPrompt = "Transform this image following the sketch lines and style instructions. Return the rendered image. Style: $prompt"
                 val payload = buildGeminiVisionPayload(editPrompt, b64, requestImageOutput = true)
                 val (code, body) = executePost(
@@ -284,8 +408,8 @@ object ByokCloudClient {
                     jsonPayload = payload,
                     headers = buildMap {
                         put("Content-Type", "application/json")
-                        if (apiKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
-                            put("x-goog-api-key", apiKey.trim())
+                        if (cleanKey.isNotBlank() && !url.contains("key=", ignoreCase = true)) {
+                            put("x-goog-api-key", cleanKey)
                         }
                     },
                     connectTimeoutMs = 15_000,
@@ -315,11 +439,11 @@ object ByokCloudClient {
                     put("response_format", "b64_json")
                 }.toString()
                 val (code, body) = executePost(
-                    url = endpoint.trim(),
+                    url = cleanEp,
                     jsonPayload = payload,
                     headers = mapOf(
                         "Content-Type" to "application/json",
-                        "Authorization" to "Bearer ${apiKey.trim()}",
+                        "Authorization" to "Bearer $cleanKey",
                     ),
                     connectTimeoutMs = 15_000,
                     readTimeoutMs = 55_000,
